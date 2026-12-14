@@ -13,6 +13,8 @@ CULTURAS_SIDRA = {
     "cana": {"codigo": "40106", "ciclo": (4, 3)},
 }
 
+CULTURAS_EXPERIMENTAIS = ("milho", "trigo", "arroz", "feijao", "cana")
+
 MODOS_CLIMA = ("auto", "api", "local", "historico_zip", "sintetico_teste")
 
 
@@ -34,7 +36,7 @@ class Configuracao:
     cultura: str = "soja"
     ano_inicio: int = 2003
     ano_fim: int = 2023
-    anos_validacao: int = 3
+    anos_validacao: int = 4
     anos_teste: int = 3
     defasagem_publicacao_anos: int = 2
     ciclo_mes_inicio: Optional[int] = None
@@ -42,6 +44,8 @@ class Configuracao:
     distancia_maxima_km: float = 150.0
     cobertura_minima: float = 0.8
     limiar_quebra: float = 0.85
+    margem_equivalencia: float = 0.05
+    alvo_modelagem: str = "razao"
     n_trials: int = 25
     n_bootstrap: int = 1000
     semente: int = 42
@@ -56,6 +60,9 @@ class Configuracao:
         inicio = self.ciclo_mes_inicio if self.ciclo_mes_inicio is not None else padrao[0]
         fim = self.ciclo_mes_fim if self.ciclo_mes_fim is not None else padrao[1]
         return int(inicio), int(fim)
+
+    def cultura_experimental(self):
+        return self.cultura in CULTURAS_EXPERIMENTAIS
 
     def validar(self):
         if self.cultura not in CULTURAS_SIDRA:
@@ -85,6 +92,10 @@ class Configuracao:
             raise ErroValidacao("cobertura_minima deve estar em (0, 1].")
         if not (0.0 < self.limiar_quebra < 1.0):
             raise ErroValidacao("limiar_quebra deve estar em (0, 1).")
+        if self.alvo_modelagem not in ("razao", "absoluto"):
+            raise ErroValidacao("alvo_modelagem deve ser 'razao' ou 'absoluto'.")
+        if not (0.0 < self.margem_equivalencia < 1.0):
+            raise ErroValidacao("margem_equivalencia deve estar em (0, 1).")
         if self.distancia_maxima_km <= 0:
             raise ErroValidacao("distancia_maxima_km deve ser positiva.")
         return self

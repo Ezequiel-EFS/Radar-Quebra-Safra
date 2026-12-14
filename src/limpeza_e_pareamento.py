@@ -23,6 +23,7 @@ COLUNAS_CLIMA = [
 LIMIAR_DIA_SECO_MM = 1.0
 LIMIAR_DIA_CALOR_C = 32.0
 DIAS_FASE_FINAL = 60
+FRACAO_MINIMA_ANOS_ESTACAO_PRINCIPAL = 0.8
 
 
 def validar_colunas(quadro, colunas_obrigatorias, nome_fonte):
@@ -50,8 +51,10 @@ def normalizar_codigo_municipio(serie):
 
 def converter_valor_sidra(serie):
     texto = serie.astype("string").str.strip()
+    zero_absoluto = texto == "-"
     texto = texto.replace({"-": pd.NA, "..": pd.NA, "...": pd.NA, "X": pd.NA, "": pd.NA})
-    return pd.to_numeric(texto.str.replace(",", ".", regex=False), errors="coerce")
+    numerico = pd.to_numeric(texto.str.replace(",", ".", regex=False), errors="coerce")
+    return numerico.mask(zero_absoluto.fillna(False), 0.0)
 
 
 def limpar_pam(bruto, config):
@@ -76,9 +79,11 @@ def limpar_pam(bruto, config):
             largo[coluna] = np.nan
     largo = largo.drop_duplicates(subset=["codigo_municipio", "ano"])
     antes = len(largo)
-    largo = largo[largo["rendimento_kgha"].notna() & (largo["rendimento_kgha"] > 0)]
     for coluna in ["area_colhida_ha", "area_plantada_ha"]:
         largo.loc[largo[coluna] < 0, coluna] = np.nan
+    rendimento_positivo = largo["rendimento_kgha"] > 0
+    perda_total = (largo["rendimento_kgha"] == 0) & (largo["area_plantada_ha"] > 0)
+    largo = largo[rendimento_positivo | perda_total]
     if largo.empty:
         raise ErroValidacao(
             "PAM: nenhum registro valido de rendimento apos a limpeza. "
@@ -89,6 +94,7 @@ def limpar_pam(bruto, config):
         "linhas_brutas": int(total_bruto),
         "pares_municipio_ano": int(antes),
         "pares_com_rendimento_valido": int(len(largo)),
+        "perdas_totais_mantidas": int((largo["rendimento_kgha"] == 0).sum()),
         "municipios_com_dados": int(largo["codigo_municipio"].nunique()),
     }
     return largo[["codigo_municipio", "ano", "rendimento_kgha", "area_colhida_ha", "area_plantada_ha"]]
@@ -235,6 +241,15 @@ def agregar_clima_por_ciclo(clima_diario, config):
         inicio, fim = limites_do_ciclo(int(ano_safra), mes_inicio, mes_fim)
         dias_esperados = (fim - inicio).days + 1
         calendario = pd.date_range(inicio, fim, freq="D")
+        datas_alimentadas = pd.DatetimeIndex(grupo["data"])
+        fora_da_janela = int(((datas_alimentadas < inicio) | (datas_alimentadas > fim)).sum())
+        if fora_da_janela:
+            raise ErroVazamento(
+                f"Estacao {estacao}, safra {int(ano_safra)}: {fora_da_janela} dia(s) fora da janela do ciclo "
+                f"{inicio.date()} a {fim.date()} entraram na agregacao."
+            )
+        data_maxima_alimentada = datas_alimentadas.max()
+        data_minima_alimentada = datas_alimentadas.min()
         grupo = grupo.set_index("data").reindex(calendario)
         chuva = grupo["precipitacao_mm"]
         tmax = grupo["temp_max_c"]
@@ -248,7 +263,9 @@ def agregar_clima_por_ciclo(clima_diario, config):
                 "codigo_estacao": estacao,
                 "ano_safra": int(ano_safra),
                 "cobertura_clima": cobertura,
-                "data_maxima_utilizada": grupo.index[chuva.notna() | tmax.notna()].max(),
+                "data_maxima_utilizada": data_maxima_alimentada,
+                "data_minima_utilizada": data_minima_alimentada,
+                "inicio_do_ciclo": inicio,
                 "limite_do_ciclo": fim,
                 "clima_precip_total_mm": chuva.mean() * dias_esperados if dias_chuva_validos else np.nan,
                 "clima_precip_60d_finais_mm": ultimos.mean() * DIAS_FASE_FINAL
@@ -280,11 +297,17 @@ def agregar_clima_por_ciclo(clima_diario, config):
 
 
 def verificar_janela_climatica(clima_estacao_ano):
-    validar_colunas(clima_estacao_ano, ["data_maxima_utilizada", "limite_do_ciclo"], "Clima por ciclo")
-    violacoes = clima_estacao_ano["data_maxima_utilizada"] > clima_estacao_ano["limite_do_ciclo"]
+    validar_colunas(
+        clima_estacao_ano,
+        ["data_maxima_utilizada", "data_minima_utilizada", "limite_do_ciclo", "inicio_do_ciclo"],
+        "Clima por ciclo",
+    )
+    depois_do_fim = clima_estacao_ano["data_maxima_utilizada"] > clima_estacao_ano["limite_do_ciclo"]
+    antes_do_inicio = clima_estacao_ano["data_minima_utilizada"] < clima_estacao_ano["inicio_do_ciclo"]
+    violacoes = depois_do_fim | antes_do_inicio
     if bool(violacoes.any()):
         raise ErroVazamento(
-            f"{int(violacoes.sum())} registros climaticos usam datas posteriores ao fim do ciclo da safra."
+            f"{int(violacoes.sum())} registros climaticos usam datas fora da janela do ciclo da safra."
         )
 
 
@@ -293,7 +316,19 @@ def associar_clima_a_municipios(pareamento, clima_estacao_ano, config):
     validar_colunas(clima_estacao_ano, ["codigo_estacao", "ano_safra", "cobertura_clima"], "Clima por ciclo")
     utilizavel = clima_estacao_ano[clima_estacao_ano["cobertura_clima"] >= config.cobertura_minima]
     juntos = pareamento.merge(utilizavel, on="codigo_estacao", how="inner")
-    juntos = juntos.sort_values(["codigo_municipio", "ano_safra", "ordem"])
+    anos_utilizaveis = juntos.groupby(["codigo_municipio", "codigo_estacao"]).agg(
+        n_anos=("ano_safra", "nunique"), melhor_ordem=("ordem", "min")
+    )
+    anos_utilizaveis = anos_utilizaveis.reset_index()
+    maximo_de_anos = anos_utilizaveis.groupby("codigo_municipio")["n_anos"].transform("max")
+    elegiveis = anos_utilizaveis[anos_utilizaveis["n_anos"] >= FRACAO_MINIMA_ANOS_ESTACAO_PRINCIPAL * maximo_de_anos]
+    principal = (
+        elegiveis.sort_values(["codigo_municipio", "melhor_ordem"])
+        .drop_duplicates("codigo_municipio")
+        .set_index("codigo_municipio")["codigo_estacao"]
+    )
+    juntos["estacao_reserva"] = (juntos["codigo_estacao"] != juntos["codigo_municipio"].map(principal)).astype(int)
+    juntos = juntos.sort_values(["codigo_municipio", "ano_safra", "estacao_reserva", "ordem"])
     escolhido = juntos.drop_duplicates(subset=["codigo_municipio", "ano_safra"], keep="first")
     escolhido = escolhido.rename(
         columns={
@@ -308,5 +343,6 @@ def associar_clima_a_municipios(pareamento, clima_estacao_ano, config):
         "codigo_estacao_usada",
         "distancia_estacao_km",
         "cobertura_clima",
+        "estacao_reserva",
     ] + COLUNAS_CLIMA
     return escolhido[colunas].reset_index(drop=True)

@@ -1,3 +1,4 @@
+import re
 import json
 import unicodedata
 import zipfile
@@ -287,6 +288,11 @@ def baixar_clima_inmet_api(sessao, config, municipios):
     return clima, estacoes[["codigo_estacao", "latitude", "longitude"]]
 
 
+DESLOCAMENTO_UTC_PARA_LOCAL_HORAS = 3
+MINIMO_HORAS_CHUVA_POR_DIA = 20
+MINIMO_HORAS_TEMPERATURA_POR_DIA = 18
+
+
 def normalizar_texto(texto):
     sem_acento = unicodedata.normalize("NFKD", str(texto)).encode("ascii", "ignore").decode("ascii")
     return sem_acento.upper().strip()
@@ -320,19 +326,34 @@ def ler_arquivo_bdmep(caminho):
     colunas_tmin = [c for c, n in nomes.items() if "TEMPERATURA MINIMA" in n]
     if coluna_data is None or coluna_chuva is None or not colunas_tmax or not colunas_tmin:
         raise ErroIngestao(f"Formato INMET nao reconhecido em {caminho}.")
+    coluna_hora = next((c for c, n in nomes.items() if n.startswith("HORA")), None)
+    data_texto = horario[coluna_data].astype(str).str.replace("/", "-")
+    if coluna_hora is not None:
+        hora_inteira = pd.to_numeric(
+            horario[coluna_hora].astype(str).str.extract(r"(\d{1,2})")[0], errors="coerce"
+        ).fillna(0)
+    else:
+        hora_inteira = pd.Series(0, index=horario.index)
+    instante_utc = pd.to_datetime(data_texto, errors="coerce") + pd.to_timedelta(hora_inteira, unit="h")
+    instante_local = instante_utc - pd.Timedelta(hours=DESLOCAMENTO_UTC_PARA_LOCAL_HORAS)
     quadro = pd.DataFrame(
         {
-            "data": pd.to_datetime(horario[coluna_data].astype(str).str.replace("/", "-"), errors="coerce"),
+            "data": instante_local.dt.normalize(),
             "precipitacao_mm": pd.to_numeric(horario[coluna_chuva], errors="coerce"),
             "temp_max_c": pd.to_numeric(horario[colunas_tmax[0]], errors="coerce"),
             "temp_min_c": pd.to_numeric(horario[colunas_tmin[0]], errors="coerce"),
         }
     ).dropna(subset=["data"])
-    diario = quadro.groupby("data").agg(
+    agrupado = quadro.groupby("data")
+    horas_chuva = agrupado["precipitacao_mm"].count()
+    horas_temperatura = agrupado["temp_max_c"].count()
+    diario = agrupado.agg(
         precipitacao_mm=("precipitacao_mm", lambda s: s.sum(min_count=1)),
         temp_max_c=("temp_max_c", "max"),
         temp_min_c=("temp_min_c", "min"),
     )
+    diario.loc[horas_chuva < MINIMO_HORAS_CHUVA_POR_DIA, "precipitacao_mm"] = np.nan
+    diario.loc[horas_temperatura < MINIMO_HORAS_TEMPERATURA_POR_DIA, ["temp_max_c", "temp_min_c"]] = np.nan
     diario = diario.reset_index()
     diario["codigo_estacao"] = codigo
     return diario[COLUNAS_PADRAO_CLIMA], {"codigo_estacao": codigo, "latitude": latitude, "longitude": longitude}
@@ -388,6 +409,13 @@ def baixar_historico_inmet_zip(sessao, config):
     return extraidos
 
 
+def ano_do_arquivo_bdmep_esta_no_intervalo(nome, ano_minimo, ano_maximo):
+    achado = re.search(r"_(\d{2})-(\d{2})-(\d{4})_A_", nome)
+    if achado is None:
+        return True
+    return ano_minimo <= int(achado.group(3)) <= ano_maximo
+
+
 def carregar_clima_local(config):
     pasta = config.caminho("data", "raw", "inmet_clima")
     if not pasta.exists():
@@ -395,12 +423,17 @@ def carregar_clima_local(config):
     arquivos_clima = sorted(pasta.glob("clima_diario*.csv"))
     arquivos_estacoes = sorted(pasta.glob("estacoes*.csv"))
     pastas_bdmep = [pasta, pasta / "bdmep"]
+    marcador_uf = f"_{config.uf.upper()}_"
     arquivos_bdmep = sorted(
         arquivo
         for pasta_busca in pastas_bdmep
         if pasta_busca.exists()
         for arquivo in pasta_busca.iterdir()
-        if arquivo.is_file() and arquivo.name.upper().startswith("INMET_") and arquivo.suffix.lower() == ".csv"
+        if arquivo.is_file()
+        and arquivo.name.upper().startswith("INMET_")
+        and arquivo.suffix.lower() == ".csv"
+        and marcador_uf in arquivo.name.upper()
+        and ano_do_arquivo_bdmep_esta_no_intervalo(arquivo.name, config.ano_inicio - 1, config.ano_fim)
     )
     quadros_clima = []
     quadros_estacoes = []
