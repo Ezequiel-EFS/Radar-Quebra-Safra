@@ -170,6 +170,27 @@ O orquestrador imprime o status de cada uma das 6 etapas e termina com código d
 
 ---
 
+## Exemplos por cultura e estado
+
+Cada execução analisa **um estado e uma cultura**. Para alternar, troque `--uf` e `--cultura`:
+
+```bash
+python main.py --uf MT --cultura soja
+python main.py --uf RS --cultura trigo
+python main.py --uf SP --cultura cana
+python main.py --uf GO --cultura milho --ano-inicio 2008 --ano-fim 2023
+```
+
+Cana-de-açúcar em Pernambuco, com a janela do clima ajustada para a safra do Nordeste (setembro do ano anterior a agosto do ano da safra) e série a partir de 2008, quando a rede automática do INMET é mais completa:
+
+```bash
+python main.py --uf PE --cultura cana --ano-inicio 2008 --ano-fim 2023 --ciclo-mes-inicio 9 --ciclo-mes-fim 8
+```
+
+Cada execução sobrescreve `reports/` e `models/`; copie essas pastas antes de rodar outra combinação se quiser guardá-las. Trocar de estado baixa os arquivos do INMET da nova UF.
+
+---
+
 ## Parâmetros principais
 
 | Argumento | Padrão | Descrição |
