@@ -2,7 +2,7 @@ import numpy as np
 import optuna
 import pandas as pd
 from scipy import stats
-from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.base import BaseEstimator, RegressorMixin, clone
 from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
@@ -10,15 +10,21 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from src import ErroValidacao
-from src.features_sem_vazamento import COLUNA_ALVO, COLUNAS_PREDITORAS
+from src.features_sem_vazamento import COLUNA_ALVO, COLUNAS_HISTORICO, COLUNAS_PREDITORAS
 
 MODELOS_CANDIDATOS = ["ridge", "random_forest", "hist_gradient_boosting"]
+BASELINES = {
+    "baseline_media_3a": "rendimento_media_3a",
+    "baseline_ultimo_valor": "rendimento_lag",
+    "baseline_tendencia_linear": "rendimento_tendencia_linear",
+}
 MODELO_REFERENCIA = "baseline_media_3a"
 ORDEM_COMPLEXIDADE = {"ridge": 1, "hist_gradient_boosting": 2, "random_forest": 3}
 NIVEL_CONFIANCA = 0.95
+COLUNA_BASE_RAZAO = "rendimento_media_3a"
 
 
-class BaselineMedia3Anos(BaseEstimator, RegressorMixin):
+class BaselineColuna(BaseEstimator, RegressorMixin):
     def __init__(self, coluna="rendimento_media_3a"):
         self.coluna = coluna
 
@@ -29,45 +35,83 @@ class BaselineMedia3Anos(BaseEstimator, RegressorMixin):
 
     def predict(self, X):
         valores = np.asarray(X[self.coluna], dtype=float)
-        return np.where(np.isfinite(valores), valores, self.mediana_)
+        reserva = np.asarray(X[COLUNA_BASE_RAZAO], dtype=float)
+        reserva = np.where(np.isfinite(reserva), reserva, self.mediana_)
+        return np.where(np.isfinite(valores), valores, reserva)
 
 
-def construir_pipeline(nome, parametros=None, semente=42):
+class ModeloEmRazao(BaseEstimator, RegressorMixin):
+    def __init__(self, estimador=None, coluna_base=COLUNA_BASE_RAZAO):
+        self.estimador = estimador
+        self.coluna_base = coluna_base
+
+    def fit(self, X, y):
+        base = np.asarray(X[self.coluna_base], dtype=float)
+        alvo = np.asarray(y, dtype=float)
+        valido = np.isfinite(base) & (base > 0) & np.isfinite(alvo)
+        if not valido.any():
+            raise ErroValidacao("Nenhuma linha com media historica positiva para treinar o alvo em razao.")
+        self.estimador_ = clone(self.estimador)
+        self.estimador_.fit(X.loc[X.index[valido]], alvo[valido] / base[valido])
+        return self
+
+    def predict(self, X):
+        base = np.asarray(X[self.coluna_base], dtype=float)
+        razao = np.asarray(self.estimador_.predict(X), dtype=float)
+        previsto = razao * base
+        return np.where(np.isfinite(base) & (base > 0), previsto, np.where(np.isfinite(base), base, 0.0))
+
+
+def construir_pipeline(nome, parametros=None, semente=42, alvo="razao"):
     parametros = dict(parametros or {})
-    if nome == MODELO_REFERENCIA:
-        return Pipeline([("modelo", BaselineMedia3Anos())])
+    if nome in BASELINES:
+        return Pipeline([("modelo", BaselineColuna(BASELINES[nome]))])
     imputador = SimpleImputer(strategy="median", keep_empty_features=True)
     if nome == "ridge":
         configuracao = {"alpha": 1.0}
         configuracao.update(parametros)
-        return Pipeline(
+        interno = Pipeline(
             [("imputador", imputador), ("escalonador", StandardScaler()), ("modelo", Ridge(**configuracao))]
         )
-    if nome == "random_forest":
+    elif nome == "random_forest":
         configuracao = {"n_estimators": 300, "min_samples_leaf": 5, "max_features": 0.6}
         configuracao.update(parametros)
-        return Pipeline(
+        interno = Pipeline(
             [
                 ("imputador", imputador),
                 ("modelo", RandomForestRegressor(random_state=semente, n_jobs=-1, **configuracao)),
             ]
         )
-    if nome == "hist_gradient_boosting":
+    elif nome == "hist_gradient_boosting":
         configuracao = {"learning_rate": 0.05, "max_iter": 300, "max_depth": 4, "min_samples_leaf": 30}
         configuracao.update(parametros)
-        return Pipeline([("modelo", HistGradientBoostingRegressor(random_state=semente, **configuracao))])
-    raise ErroValidacao(f"Modelo desconhecido: {nome}")
+        interno = Pipeline(
+            [
+                (
+                    "modelo",
+                    HistGradientBoostingRegressor(random_state=semente, early_stopping=False, **configuracao),
+                )
+            ]
+        )
+    else:
+        raise ErroValidacao(f"Modelo desconhecido: {nome}")
+    if alvo == "razao":
+        return ModeloEmRazao(estimador=interno)
+    return interno
 
 
-def calcular_metricas_regressao(observado, previsto):
+def calcular_metricas_regressao(observado, previsto, pesos=None):
     y = np.asarray(observado, dtype=float)
     p = np.asarray(previsto, dtype=float)
+    w = np.asarray(pesos, dtype=float) if pesos is not None else np.ones_like(y)
     mascara = np.isfinite(y) & np.isfinite(p)
     y = y[mascara]
     p = p[mascara]
+    w = w[mascara]
     if y.size == 0:
         return {
             "mae_kgha": np.nan,
+            "mae_ponderado_area_kgha": np.nan,
             "rmse_kgha": np.nan,
             "vies_kgha": np.nan,
             "mape_pct": np.nan,
@@ -78,8 +122,15 @@ def calcular_metricas_regressao(observado, previsto):
     positivos = y > 0
     soma_quadrados_total = float(np.sum((y - y.mean()) ** 2))
     soma_quadrados_residual = float(np.sum(erro**2))
+    pesos_validos = np.isfinite(w) & (w > 0)
+    mae_ponderado = (
+        float(np.sum(np.abs(erro[pesos_validos]) * w[pesos_validos]) / np.sum(w[pesos_validos]))
+        if pesos is not None and pesos_validos.any()
+        else np.nan
+    )
     return {
         "mae_kgha": float(np.mean(np.abs(erro))),
+        "mae_ponderado_area_kgha": mae_ponderado,
         "rmse_kgha": float(np.sqrt(np.mean(erro**2))),
         "vies_kgha": float(np.mean(erro)),
         "mape_pct": float(np.mean(np.abs(erro[positivos]) / y[positivos]) * 100.0) if positivos.any() else np.nan,
@@ -97,34 +148,41 @@ def gerar_dobras_walk_forward(dados_desenvolvimento, anos_validacao, defasagem):
         yield int(ano), indices_treino, indices_validacao
 
 
-def avaliar_modelos_walk_forward(dados_desenvolvimento, nomes_modelos, anos_validacao, config, parametros_por_modelo=None):
-    parametros_por_modelo = parametros_por_modelo or {}
-    previsoes = []
-    for nome in nomes_modelos:
-        for ano, indices_treino, indices_validacao in gerar_dobras_walk_forward(
-            dados_desenvolvimento, anos_validacao, config.defasagem_publicacao_anos
-        ):
-            modelo = construir_pipeline(nome, parametros_por_modelo.get(nome), config.semente)
-            modelo.fit(
-                dados_desenvolvimento.loc[indices_treino, COLUNAS_PREDITORAS],
-                dados_desenvolvimento.loc[indices_treino, COLUNA_ALVO],
-            )
-            bloco = dados_desenvolvimento.loc[indices_validacao, ["codigo_municipio", "ano", COLUNA_ALVO]].copy()
-            bloco["previsto"] = modelo.predict(dados_desenvolvimento.loc[indices_validacao, COLUNAS_PREDITORAS])
-            bloco["referencia"] = dados_desenvolvimento.loc[indices_validacao, "rendimento_media_3a"].to_numpy()
-            bloco["modelo"] = nome
-            bloco["n_treino"] = len(indices_treino)
-            previsoes.append(bloco)
-    resultado = pd.concat(previsoes, ignore_index=True).rename(columns={COLUNA_ALVO: "observado"})
+def prever_com_retreino_anual(dados, anos_alvo, nome, parametros, config, colunas=None):
+    colunas = list(colunas or COLUNAS_PREDITORAS)
+    blocos = []
+    for ano, indices_treino, indices_alvo in gerar_dobras_walk_forward(dados, anos_alvo, config.defasagem_publicacao_anos):
+        modelo = construir_pipeline(nome, parametros, config.semente, config.alvo_modelagem)
+        modelo.fit(dados.loc[indices_treino, colunas], dados.loc[indices_treino, COLUNA_ALVO])
+        bloco = dados.loc[
+            indices_alvo, ["codigo_municipio", "ano", COLUNA_ALVO, "area_colhida_ha", "clima_ausente"]
+        ].copy()
+        bloco["previsto"] = modelo.predict(dados.loc[indices_alvo, colunas])
+        bloco["referencia"] = dados.loc[indices_alvo, "rendimento_media_3a"].to_numpy()
+        bloco["modelo"] = nome
+        bloco["n_treino"] = len(indices_treino)
+        blocos.append(bloco)
+    resultado = pd.concat(blocos, ignore_index=True).rename(columns={COLUNA_ALVO: "observado"})
     resultado["erro_absoluto"] = (resultado["previsto"] - resultado["observado"]).abs()
     resultado["erro_quadratico"] = (resultado["previsto"] - resultado["observado"]) ** 2
     return resultado
 
 
+def avaliar_modelos_walk_forward(dados_desenvolvimento, nomes_modelos, anos_validacao, config, parametros_por_modelo=None):
+    parametros_por_modelo = parametros_por_modelo or {}
+    previsoes = [
+        prever_com_retreino_anual(
+            dados_desenvolvimento, anos_validacao, nome, parametros_por_modelo.get(nome), config
+        )
+        for nome in nomes_modelos
+    ]
+    return pd.concat(previsoes, ignore_index=True)
+
+
 def resumir_metricas_por_modelo(previsoes):
     linhas = []
     for nome, grupo in previsoes.groupby("modelo", sort=False):
-        metricas = calcular_metricas_regressao(grupo["observado"], grupo["previsto"])
+        metricas = calcular_metricas_regressao(grupo["observado"], grupo["previsto"], grupo["area_colhida_ha"])
         metricas["modelo"] = nome
         por_ano = [
             calcular_metricas_regressao(sub["observado"], sub["previsto"])["rmse_kgha"]
@@ -133,11 +191,21 @@ def resumir_metricas_por_modelo(previsoes):
         metricas["rmse_medio_por_dobra_kgha"] = float(np.nanmean(por_ano))
         linhas.append(metricas)
     tabela = pd.DataFrame(linhas)
-    colunas = ["modelo", "mae_kgha", "rmse_kgha", "rmse_medio_por_dobra_kgha", "vies_kgha", "mape_pct", "r2", "n_observacoes"]
+    colunas = [
+        "modelo",
+        "mae_kgha",
+        "mae_ponderado_area_kgha",
+        "rmse_kgha",
+        "rmse_medio_por_dobra_kgha",
+        "vies_kgha",
+        "mape_pct",
+        "r2",
+        "n_observacoes",
+    ]
     return tabela[colunas].sort_values("mae_kgha").reset_index(drop=True)
 
 
-def bootstrap_por_cluster(valores, clusters, n_bootstrap, semente):
+def bootstrap_por_cluster(valores, clusters, n_bootstrap, semente, nivel=NIVEL_CONFIANCA):
     quadro = pd.DataFrame({"valor": np.asarray(valores, dtype=float), "cluster": np.asarray(clusters)})
     quadro = quadro.dropna(subset=["valor"])
     agregado = quadro.groupby("cluster")["valor"].agg(["sum", "count"])
@@ -149,11 +217,18 @@ def bootstrap_por_cluster(valores, clusters, n_bootstrap, semente):
     gerador = np.random.default_rng(semente)
     sorteio = gerador.integers(0, len(agregado), size=(n_bootstrap, len(agregado)))
     medias = somas[sorteio].sum(axis=1) / contagens[sorteio].sum(axis=1)
-    alfa = (1.0 - NIVEL_CONFIANCA) / 2.0
+    alfa = (1.0 - nivel) / 2.0
     return float(somas.sum() / contagens.sum()), float(np.quantile(medias, alfa)), float(np.quantile(medias, 1.0 - alfa))
 
 
-def comparar_com_referencia(previsoes, modelo_referencia, config):
+def skill_score_mse(erro_quadratico_modelo, erro_quadratico_referencia):
+    denominador = float(np.mean(erro_quadratico_referencia))
+    if not np.isfinite(denominador) or denominador <= 0:
+        return np.nan
+    return float(1.0 - np.mean(erro_quadratico_modelo) / denominador)
+
+
+def comparar_com_referencia(previsoes, modelo_referencia, config, nivel=NIVEL_CONFIANCA):
     referencia = previsoes[previsoes["modelo"] == modelo_referencia].set_index(["codigo_municipio", "ano"])
     linhas = []
     for nome in previsoes["modelo"].unique():
@@ -164,13 +239,17 @@ def comparar_com_referencia(previsoes, modelo_referencia, config):
         diferenca = (alvo.loc[comum, "erro_absoluto"] - referencia.loc[comum, "erro_absoluto"]).rename("d")
         diferenca = diferenca.reset_index()
         media, inferior, superior = bootstrap_por_cluster(
-            diferenca["d"], diferenca["codigo_municipio"], config.n_bootstrap, config.semente
+            diferenca["d"], diferenca["ano"], config.n_bootstrap, config.semente, nivel
+        )
+        _, inferior_mun, superior_mun = bootstrap_por_cluster(
+            diferenca["d"], diferenca["codigo_municipio"], config.n_bootstrap, config.semente, nivel
         )
         por_municipio = diferenca.groupby("codigo_municipio")["d"].mean().to_numpy()
         if len(por_municipio) >= 10 and np.any(por_municipio != 0):
             valor_p = float(stats.wilcoxon(por_municipio, zero_method="wilcox").pvalue)
         else:
             valor_p = np.nan
+        diferenca_por_ano = diferenca.groupby("ano")["d"].mean()
         linhas.append(
             {
                 "modelo": nome,
@@ -178,7 +257,14 @@ def comparar_com_referencia(previsoes, modelo_referencia, config):
                 "diferenca_media_erro_abs_kgha": media,
                 "ic95_inferior": inferior,
                 "ic95_superior": superior,
-                "p_wilcoxon_por_municipio": valor_p,
+                "ic_por_municipio_inferior": inferior_mun,
+                "ic_por_municipio_superior": superior_mun,
+                "anos_em_que_supera": int((diferenca_por_ano < 0).sum()),
+                "n_anos": int(len(diferenca_por_ano)),
+                "skill_score_mse": skill_score_mse(
+                    alvo.loc[comum, "erro_quadratico"], referencia.loc[comum, "erro_quadratico"]
+                ),
+                "p_wilcoxon_informativo": valor_p,
                 "n_pares": int(len(diferenca)),
                 "n_municipios": int(diferenca["codigo_municipio"].nunique()),
             }
@@ -186,32 +272,44 @@ def comparar_com_referencia(previsoes, modelo_referencia, config):
     return pd.DataFrame(linhas)
 
 
+def escolher_referencia(metricas):
+    baselines = metricas[metricas["modelo"].isin(BASELINES)]
+    if baselines.empty:
+        return MODELO_REFERENCIA
+    return str(baselines.sort_values("mae_kgha").iloc[0]["modelo"])
+
+
 def escolher_modelo(metricas, previsoes, config):
     candidatos = metricas[metricas["modelo"].isin(MODELOS_CANDIDATOS)]
     if candidatos.empty:
         raise ErroValidacao("Nenhum modelo candidato avaliado.")
-    melhor = str(candidatos.sort_values("mae_kgha").iloc[0]["modelo"])
-    comparacao = comparar_com_referencia(
-        previsoes[previsoes["modelo"].isin(MODELOS_CANDIDATOS)], melhor, config
+    melhor_linha = candidatos.sort_values("mae_kgha").iloc[0]
+    melhor = str(melhor_linha["modelo"])
+    margem = config.margem_equivalencia * float(melhor_linha["mae_kgha"])
+    previsoes_candidatos = previsoes[previsoes["modelo"].isin(MODELOS_CANDIDATOS)]
+    n_comparacoes = max(len(candidatos) - 1, 1)
+    nivel_tost = 1.0 - 2.0 * (0.05 / n_comparacoes)
+    comparacao = comparar_com_referencia(previsoes_candidatos, melhor, config)
+    comparacao_tost = comparar_com_referencia(previsoes_candidatos, melhor, config, nivel_tost)
+    comparacao["ic_tost_inferior"] = comparacao_tost["ic95_inferior"].to_numpy()
+    comparacao["ic_tost_superior"] = comparacao_tost["ic95_superior"].to_numpy()
+    comparacao["margem_equivalencia_kgha"] = margem
+    comparacao["equivalente_tost"] = (
+        (comparacao["ic_tost_inferior"] >= -margem) & (comparacao["ic_tost_superior"] <= margem)
     )
-    equivalentes = [melhor]
-    for _, linha in comparacao.iterrows():
-        ic_contem_zero = linha["ic95_inferior"] <= 0.0 <= linha["ic95_superior"]
-        valor_p = linha["p_wilcoxon_por_municipio"]
-        sem_evidencia = (not np.isfinite(valor_p)) or valor_p >= 0.05
-        if ic_contem_zero and sem_evidencia:
-            equivalentes.append(str(linha["modelo"]))
+    equivalentes = [melhor] + [str(n) for n in comparacao.loc[comparacao["equivalente_tost"], "modelo"]]
     escolhido = min(equivalentes, key=lambda nome: ORDEM_COMPLEXIDADE[nome])
     if escolhido == melhor:
         justificativa = (
             f"'{melhor}' obteve o menor erro absoluto medio fora da amostra e nenhum candidato mais simples "
-            "e estatisticamente equivalente a ele."
+            f"foi comprovadamente equivalente a ele (margem de {config.margem_equivalencia:.0%} do erro)."
         )
     else:
         justificativa = (
-            f"'{melhor}' teve o menor erro absoluto medio, porem '{escolhido}' e estatisticamente equivalente "
-            "(intervalo de confianca da diferenca contem zero e teste de Wilcoxon sem evidencia contra) "
-            "e mais simples; pelo criterio de parcimonia, '{0}' foi escolhido.".format(escolhido)
+            f"'{melhor}' teve o menor erro absoluto medio, porem '{escolhido}' e mais simples e o intervalo "
+            f"da diferenca (bootstrap por ano, nivel {nivel_tost:.1%}, ajustado para {n_comparacoes} comparacao(oes)) "
+            f"cabe inteiro na margem de equivalencia de mais ou menos {margem:.1f} kg/ha "
+            f"({config.margem_equivalencia:.0%} do erro). Pelo criterio de parcimonia, '{escolhido}' foi escolhido."
         )
     return escolhido, melhor, comparacao, justificativa
 
@@ -237,67 +335,95 @@ def sugerir_parametros(tentativa, nome):
     raise ErroValidacao(f"Sem espaco de busca definido para {nome}")
 
 
-def rmse_medio_walk_forward(nome, parametros, dados_desenvolvimento, anos_validacao, config):
-    rmses = []
-    for _, indices_treino, indices_validacao in gerar_dobras_walk_forward(
-        dados_desenvolvimento, anos_validacao, config.defasagem_publicacao_anos
-    ):
-        modelo = construir_pipeline(nome, parametros, config.semente)
-        modelo.fit(
-            dados_desenvolvimento.loc[indices_treino, COLUNAS_PREDITORAS],
-            dados_desenvolvimento.loc[indices_treino, COLUNA_ALVO],
-        )
-        previsto = modelo.predict(dados_desenvolvimento.loc[indices_validacao, COLUNAS_PREDITORAS])
-        rmses.append(calcular_metricas_regressao(dados_desenvolvimento.loc[indices_validacao, COLUNA_ALVO], previsto)["rmse_kgha"])
-    return float(np.mean(rmses))
+def mae_medio_walk_forward(nome, parametros, dados, anos, config):
+    previsoes = prever_com_retreino_anual(dados, anos, nome, parametros, config)
+    return float(np.mean([grupo["erro_absoluto"].mean() for _, grupo in previsoes.groupby("ano")]))
+
+
+def dividir_anos_para_otimizacao(anos_validacao):
+    anos = list(anos_validacao)
+    if len(anos) >= 3:
+        return anos[:-1], anos[-1]
+    return anos, None
 
 
 def otimizar_hiperparametros(nome, dados_desenvolvimento, anos_validacao, config):
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    rmse_padrao = rmse_medio_walk_forward(nome, {}, dados_desenvolvimento, anos_validacao, config)
+    anos_otimizacao, ano_confirmacao = dividir_anos_para_otimizacao(anos_validacao)
+    mae_padrao = mae_medio_walk_forward(nome, {}, dados_desenvolvimento, anos_otimizacao, config)
 
     def objetivo(tentativa):
         parametros = sugerir_parametros(tentativa, nome)
-        return rmse_medio_walk_forward(nome, parametros, dados_desenvolvimento, anos_validacao, config)
+        return mae_medio_walk_forward(nome, parametros, dados_desenvolvimento, anos_otimizacao, config)
 
     estudo = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=config.semente))
     estudo.optimize(objetivo, n_trials=config.n_trials, catch=(ValueError,), show_progress_bar=False)
     concluidas = [t for t in estudo.trials if t.value is not None]
+    resumo = {
+        "anos_otimizacao": anos_otimizacao,
+        "ano_confirmacao": ano_confirmacao,
+        "mae_otimizacao_padrao": mae_padrao,
+        "mae_otimizacao_otimizado": mae_padrao,
+        "mae_confirmacao_padrao": np.nan,
+        "mae_confirmacao_otimizado": np.nan,
+        "confirmado_fora_da_busca": ano_confirmacao is not None,
+    }
     if not concluidas:
-        return {}, rmse_padrao, rmse_padrao, False, pd.DataFrame()
+        return {}, resumo, False, pd.DataFrame()
     melhor_valor = float(estudo.best_value)
-    usar_otimizado = melhor_valor < rmse_padrao
-    parametros_finais = dict(estudo.best_params) if usar_otimizado else {}
-    tentativas = estudo.trials_dataframe()[["number", "value"] + [c for c in estudo.trials_dataframe().columns if c.startswith("params_")]]
-    return parametros_finais, rmse_padrao, melhor_valor, usar_otimizado, tentativas.sort_values("value").reset_index(drop=True)
+    resumo["mae_otimizacao_otimizado"] = melhor_valor
+    parametros_candidatos = dict(estudo.best_params)
+    if ano_confirmacao is not None:
+        resumo["mae_confirmacao_padrao"] = mae_medio_walk_forward(
+            nome, {}, dados_desenvolvimento, [ano_confirmacao], config
+        )
+        resumo["mae_confirmacao_otimizado"] = mae_medio_walk_forward(
+            nome, parametros_candidatos, dados_desenvolvimento, [ano_confirmacao], config
+        )
+        usar_otimizado = resumo["mae_confirmacao_otimizado"] < resumo["mae_confirmacao_padrao"]
+    else:
+        usar_otimizado = melhor_valor < mae_padrao
+    parametros_finais = parametros_candidatos if usar_otimizado else {}
+    tabela = estudo.trials_dataframe()
+    tentativas = tabela[["number", "value"] + [c for c in tabela.columns if c.startswith("params_")]]
+    return parametros_finais, resumo, usar_otimizado, tentativas.sort_values("value").reset_index(drop=True)
 
 
 def calcular_curva_de_aprendizado(nome, parametros, dados_desenvolvimento, anos_validacao, config, minimo_anos=3):
+    dobras = list(gerar_dobras_walk_forward(dados_desenvolvimento, anos_validacao, config.defasagem_publicacao_anos))
+    disponiveis_por_dobra = {
+        ano: sorted(int(a) for a in dados_desenvolvimento.loc[indices_treino, "ano"].unique())
+        for ano, indices_treino, _ in dobras
+    }
+    maximo_comum = min(len(anos) for anos in disponiveis_por_dobra.values())
+    colunas_vazias = ["n_anos_treino", "rmse_treino_in_sample", "rmse_validacao", "desvio_validacao", "n_dobras"]
+    if maximo_comum < minimo_anos:
+        return pd.DataFrame(columns=colunas_vazias)
     registros = []
-    for ano, _, indices_validacao in gerar_dobras_walk_forward(
-        dados_desenvolvimento, anos_validacao, config.defasagem_publicacao_anos
-    ):
-        anos_disponiveis = sorted(
-            int(a) for a in dados_desenvolvimento.loc[dados_desenvolvimento["ano"] <= ano - config.defasagem_publicacao_anos, "ano"].unique()
-        )
-        for quantidade in range(minimo_anos, len(anos_disponiveis) + 1):
-            anos_usados = anos_disponiveis[-quantidade:]
+    for ano, _, indices_validacao in dobras:
+        validacao = dados_desenvolvimento.loc[indices_validacao]
+        for quantidade in range(minimo_anos, maximo_comum + 1):
+            anos_usados = disponiveis_por_dobra[ano][-quantidade:]
             treino = dados_desenvolvimento[dados_desenvolvimento["ano"].isin(anos_usados)]
-            modelo = construir_pipeline(nome, parametros, config.semente)
+            modelo = construir_pipeline(nome, parametros, config.semente, config.alvo_modelagem)
             modelo.fit(treino[COLUNAS_PREDITORAS], treino[COLUNA_ALVO])
-            rmse_treino = calcular_metricas_regressao(treino[COLUNA_ALVO], modelo.predict(treino[COLUNAS_PREDITORAS]))["rmse_kgha"]
-            validacao = dados_desenvolvimento.loc[indices_validacao]
+            rmse_treino = calcular_metricas_regressao(
+                treino[COLUNA_ALVO], modelo.predict(treino[COLUNAS_PREDITORAS])
+            )["rmse_kgha"]
             rmse_validacao = calcular_metricas_regressao(
                 validacao[COLUNA_ALVO], modelo.predict(validacao[COLUNAS_PREDITORAS])
             )["rmse_kgha"]
             registros.append(
-                {"n_anos_treino": quantidade, "dobra": ano, "rmse_treino": rmse_treino, "rmse_validacao": rmse_validacao}
+                {
+                    "n_anos_treino": quantidade,
+                    "dobra": ano,
+                    "rmse_treino_in_sample": rmse_treino,
+                    "rmse_validacao": rmse_validacao,
+                }
             )
-    if not registros:
-        return pd.DataFrame(columns=["n_anos_treino", "rmse_treino", "rmse_validacao", "desvio_validacao", "n_dobras"])
     quadro = pd.DataFrame(registros)
     agregado = quadro.groupby("n_anos_treino").agg(
-        rmse_treino=("rmse_treino", "mean"),
+        rmse_treino_in_sample=("rmse_treino_in_sample", "mean"),
         rmse_validacao=("rmse_validacao", "mean"),
         desvio_validacao=("rmse_validacao", "std"),
         n_dobras=("dobra", "nunique"),
@@ -305,32 +431,60 @@ def calcular_curva_de_aprendizado(nome, parametros, dados_desenvolvimento, anos_
     return agregado.reset_index()
 
 
+def calcular_rmse_baseline_nas_dobras(nome_baseline, dados_desenvolvimento, anos_validacao, config):
+    previsoes = prever_com_retreino_anual(dados_desenvolvimento, anos_validacao, nome_baseline, None, config)
+    return float(np.mean([np.sqrt(g["erro_quadratico"].mean()) for _, g in previsoes.groupby("ano")]))
+
+
+def executar_ablacao_clima(dados_desenvolvimento, nome, parametros, anos_validacao, config):
+    sem_clima = prever_com_retreino_anual(
+        dados_desenvolvimento, anos_validacao, nome, parametros, config, COLUNAS_HISTORICO
+    )
+    sem_clima["modelo"] = f"{nome}_somente_historico"
+    com_clima = prever_com_retreino_anual(dados_desenvolvimento, anos_validacao, nome, parametros, config)
+    com_clima["modelo"] = f"{nome}_historico_mais_clima"
+    juntas = pd.concat([sem_clima, com_clima], ignore_index=True)
+    metricas = resumir_metricas_por_modelo(juntas)
+    comparacao = comparar_com_referencia(juntas, f"{nome}_somente_historico", config)
+    return {"metricas": metricas, "comparacao": comparacao}
+
+
 def executar_selecao_e_otimizacao(treino, validacao, config):
     desenvolvimento = pd.concat([treino, validacao], ignore_index=True)
     anos_validacao = sorted(int(a) for a in validacao["ano"].unique())
-    nomes = [MODELO_REFERENCIA] + MODELOS_CANDIDATOS
+    nomes = list(BASELINES) + MODELOS_CANDIDATOS
     previsoes = avaliar_modelos_walk_forward(desenvolvimento, nomes, anos_validacao, config)
     metricas = resumir_metricas_por_modelo(previsoes)
+    referencia = escolher_referencia(metricas)
     escolhido, melhor_mae, comparacao_entre_candidatos, justificativa = escolher_modelo(metricas, previsoes, config)
-    comparacao_com_baseline = comparar_com_referencia(previsoes, MODELO_REFERENCIA, config)
-    parametros, rmse_padrao, rmse_otimizado, usou_otimizado, tentativas = otimizar_hiperparametros(
+    previsoes_comparaveis = previsoes[previsoes["modelo"].isin([referencia] + MODELOS_CANDIDATOS)]
+    comparacao_com_baseline = comparar_com_referencia(previsoes_comparaveis, referencia, config)
+    parametros, resumo_otimizacao, usou_otimizado, tentativas = otimizar_hiperparametros(
         escolhido, desenvolvimento, anos_validacao, config
     )
     parametros_curva = parametros if usou_otimizado else {}
     curva = calcular_curva_de_aprendizado(escolhido, parametros_curva, desenvolvimento, anos_validacao, config)
+    if not curva.empty:
+        curva["rmse_baseline_validacao"] = calcular_rmse_baseline_nas_dobras(
+            referencia, desenvolvimento, anos_validacao, config
+        )
+    previsoes_escolhido_final = prever_com_retreino_anual(desenvolvimento, anos_validacao, escolhido, parametros, config)
+    ablacao = executar_ablacao_clima(desenvolvimento, escolhido, parametros_curva, anos_validacao, config)
     return {
         "curva_aprendizado": curva,
         "modelo_escolhido": escolhido,
         "modelo_menor_mae": melhor_mae,
+        "modelo_referencia": referencia,
         "justificativa": justificativa,
         "metricas_walk_forward": metricas,
         "comparacao_com_baseline": comparacao_com_baseline,
         "comparacao_entre_candidatos": comparacao_entre_candidatos,
         "previsoes_walk_forward": previsoes,
+        "previsoes_escolhido_parametros_finais": previsoes_escolhido_final,
         "parametros_otimizados": parametros,
-        "rmse_walk_forward_padrao": rmse_padrao,
-        "rmse_walk_forward_otimizado": rmse_otimizado,
+        "resumo_otimizacao": resumo_otimizacao,
         "usou_parametros_otimizados": usou_otimizado,
         "tentativas_optuna": tentativas,
+        "ablacao_clima": ablacao,
         "anos_validacao": anos_validacao,
     }

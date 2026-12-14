@@ -55,7 +55,7 @@ def ler_argumentos():
     leitor.add_argument("--cultura", default="soja", choices=sorted(CULTURAS_SIDRA))
     leitor.add_argument("--ano-inicio", type=int, default=2003)
     leitor.add_argument("--ano-fim", type=int, default=2023)
-    leitor.add_argument("--anos-validacao", type=int, default=3)
+    leitor.add_argument("--anos-validacao", type=int, default=4)
     leitor.add_argument("--anos-teste", type=int, default=3)
     leitor.add_argument("--defasagem-publicacao", type=int, default=2)
     leitor.add_argument("--ciclo-mes-inicio", type=int, default=None)
@@ -63,6 +63,8 @@ def ler_argumentos():
     leitor.add_argument("--distancia-maxima-km", type=float, default=150.0)
     leitor.add_argument("--cobertura-minima", type=float, default=0.8)
     leitor.add_argument("--limiar-quebra", type=float, default=0.85)
+    leitor.add_argument("--margem-equivalencia", type=float, default=0.05)
+    leitor.add_argument("--alvo", default="razao", choices=["razao", "absoluto"])
     leitor.add_argument("--n-trials", type=int, default=25)
     leitor.add_argument("--n-bootstrap", type=int, default=1000)
     leitor.add_argument("--semente", type=int, default=42)
@@ -88,6 +90,8 @@ def montar_configuracao(argumentos):
         distancia_maxima_km=argumentos.distancia_maxima_km,
         cobertura_minima=argumentos.cobertura_minima,
         limiar_quebra=argumentos.limiar_quebra,
+        margem_equivalencia=argumentos.margem_equivalencia,
+        alvo_modelagem=argumentos.alvo,
         n_trials=argumentos.n_trials,
         n_bootstrap=argumentos.n_bootstrap,
         semente=argumentos.semente,
@@ -155,6 +159,11 @@ def executar(config):
     inicio = time.time()
     config.criar_pastas()
     print(f"Radar de Quebra de Safra: cultura={config.cultura} uf={config.uf} anos={config.ano_inicio}-{config.ano_fim}")
+    if config.cultura_experimental():
+        print(
+            f"[AVISO] cultura '{config.cultura}' e EXPERIMENTAL: a janela do ciclo e aproximada e a PAM mistura safras. "
+            "Apenas soja no Parana esta com janela plausivel."
+        )
     municipios, pam_bruto, clima, estacoes, origem_clima = etapa_ingestao(config)
     pam, clima_municipio, municipios_limpos = etapa_limpeza_e_pareamento(config, municipios, pam_bruto, clima, estacoes)
     treino, validacao, teste = etapa_features_e_divisao(config, pam, clima_municipio, municipios_limpos)

@@ -11,7 +11,8 @@ from sklearn.metrics import roc_auc_score
 
 from src.features_sem_vazamento import COLUNA_ALVO, COLUNAS_ANOMALIA, COLUNAS_PREDITORAS
 from src.limpeza_e_pareamento import COLUNAS_CLIMA
-from src.selecao_e_optuna import MODELO_REFERENCIA
+from src.limpeza_e_pareamento import COLUNAS_CLIMA
+from src.selecao_e_optuna import MODELO_REFERENCIA, prever_com_retreino_anual
 from src.treino_e_avaliacao import metricas_de_alerta
 
 
@@ -110,47 +111,89 @@ def plotar_rmse_por_dobra(previsoes, caminho):
 
 def plotar_curva_aprendizado(curva, caminho):
     figura, eixo = plt.subplots(figsize=(7, 4.5))
-    eixo.plot(curva["n_anos_treino"], curva["rmse_treino"], marker="o", label="treino")
-    eixo.plot(curva["n_anos_treino"], curva["rmse_validacao"], marker="o", label="validacao")
+    eixo.plot(curva["n_anos_treino"], curva["rmse_treino_in_sample"], marker="o", linestyle=":", label="treino (in-sample, so referencia)")
+    eixo.plot(curva["n_anos_treino"], curva["rmse_validacao"], marker="o", label="validacao (fora da amostra)")
     desvio = curva["desvio_validacao"].fillna(0.0)
     eixo.fill_between(
         curva["n_anos_treino"], curva["rmse_validacao"] - desvio, curva["rmse_validacao"] + desvio, alpha=0.2
     )
-    eixo.set_xlabel("Numero de anos usados no treino (os mais recentes antes da validacao)")
+    if "rmse_baseline_validacao" in curva.columns:
+        eixo.axhline(float(curva["rmse_baseline_validacao"].iloc[0]), color="gray", linestyle="--", label="baseline na validacao")
+    eixo.set_xlabel("Numero de anos usados no treino (iguais em todas as dobras)")
     eixo.set_ylabel("Raiz do erro quadratico medio (kg/ha)")
-    eixo.set_title("Curva de aprendizado: treino contra validacao")
-    eixo.legend()
+    eixo.set_title("Curva de aprendizado")
+    eixo.legend(fontsize=8)
     salvar_figura(figura, caminho)
 
 
 def diagnosticar_curva(curva):
     if curva is None or len(curva) < 2:
         return "Curva com poucos pontos: nao foi possivel diagnosticar."
+    primeiro = curva.iloc[0]
     ultimo = curva.iloc[-1]
-    anterior = curva.iloc[-2]
-    lacuna = float(ultimo["rmse_validacao"] - ultimo["rmse_treino"])
-    lacuna_relativa = lacuna / float(ultimo["rmse_validacao"]) if ultimo["rmse_validacao"] > 0 else np.nan
-    melhora = (
-        float(anterior["rmse_validacao"] - ultimo["rmse_validacao"]) / float(anterior["rmse_validacao"])
-        if anterior["rmse_validacao"] > 0
-        else np.nan
-    )
-    frases = []
-    if np.isfinite(lacuna_relativa) and lacuna_relativa > 0.30:
+    melhor_ponto = curva.loc[curva["rmse_validacao"].idxmin()]
+    frases = [
+        "O erro de treino e calculado nos proprios dados ajustados (in-sample): ele e sempre otimista, principalmente em Random Forest, "
+        "e por isso NAO e usado para afirmar sobreajuste. O diagnostico abaixo usa apenas o erro de validacao, nas mesmas dobras em todos os pontos."
+    ]
+    variacao = (float(ultimo["rmse_validacao"]) - float(primeiro["rmse_validacao"])) / float(primeiro["rmse_validacao"])
+    if variacao < -0.03:
+        frases.append(f"O erro de validacao cai {abs(variacao):.0%} ao usar mais anos: mais historico ajuda.")
+    elif variacao > 0.03:
         frases.append(
-            f"A validacao fica {lacuna_relativa:.0%} acima do treino: ha sobreajuste. Regularizacao mais forte ou um modelo mais simples tende a ajudar."
-        )
-    elif np.isfinite(lacuna_relativa) and lacuna_relativa < 0.10:
-        frases.append(
-            "Treino e validacao tem erros proximos: nao ha sobreajuste relevante. O erro restante vem de informacao que as variaveis nao capturam, nao de falta de ajuste."
+            f"O erro de validacao SOBE {variacao:.0%} ao usar mais anos: anos antigos podem estar prejudicando (mudanca de regime) ou o modelo sobreajusta."
         )
     else:
-        frases.append(f"A validacao fica {lacuna_relativa:.0%} acima do treino: sobreajuste moderado.")
-    if np.isfinite(melhora) and melhora > 0.02:
-        frases.append("O erro de validacao ainda cai ao adicionar anos: mais dados historicos devem ajudar.")
-    else:
-        frases.append("O erro de validacao estabilizou: adicionar mais anos antigos traria pouco ganho.")
+        frases.append("O erro de validacao ficou praticamente estavel: mais anos antigos trazem pouco ganho.")
+    if int(melhor_ponto["n_anos_treino"]) < int(ultimo["n_anos_treino"]):
+        frases.append(f"O menor erro ocorre com {int(melhor_ponto['n_anos_treino'])} anos, nao com o maximo.")
+    if "rmse_baseline_validacao" in curva.columns:
+        baseline = float(ultimo["rmse_baseline_validacao"])
+        if float(ultimo["rmse_validacao"]) >= baseline:
+            frases.append(
+                "Mesmo com todos os anos, o modelo NAO supera o baseline na validacao: o problema e falta de sinal nas variaveis, nao falta de dados."
+            )
+        else:
+            frases.append("Com todos os anos, o modelo fica abaixo do erro do baseline na validacao.")
+    desvio = float(ultimo["desvio_validacao"]) if np.isfinite(ultimo["desvio_validacao"]) else 0.0
+    frases.append(f"A variacao entre dobras no ultimo ponto e de {desvio:.0f} kg/ha, entao a curva e ruidosa com poucas dobras.")
     return " ".join(frases)
+
+
+def analisar_qualidade_da_serie(dados):
+    pivo = dados.pivot_table(index="ano", columns="codigo_municipio", values=COLUNA_ALVO)
+    anos_por_municipio = dados.groupby("codigo_municipio")["ano"].count()
+    municipios_por_ano = dados.groupby("ano")["codigo_municipio"].nunique()
+    autocorrelacoes = []
+    for coluna in pivo.columns:
+        serie = pivo[coluna].dropna()
+        if len(serie) >= 6:
+            autocorrelacoes.append(float(serie.autocorr(lag=1)))
+    por_municipio = dados.groupby("codigo_municipio")[COLUNA_ALVO].agg(["mean", "std"]).dropna()
+    heterocedasticidade = float(por_municipio["mean"].corr(por_municipio["std"], method="spearman")) if len(por_municipio) > 5 else np.nan
+    razao = dados[COLUNA_ALVO] / dados["rendimento_media_3a"]
+    colunas_vif = [c for c in COLUNAS_CLIMA if dados[c].notna().sum() > 50]
+    matriz = dados[colunas_vif].dropna()
+    vifs = []
+    if len(matriz) > 50 and len(colunas_vif) > 2:
+        padronizada = (matriz - matriz.mean()) / matriz.std().replace(0, 1)
+        for coluna in colunas_vif:
+            outras = padronizada.drop(columns=[coluna]).to_numpy()
+            alvo = padronizada[coluna].to_numpy()
+            coeficientes, *_ = np.linalg.lstsq(outras, alvo, rcond=None)
+            residuo = alvo - outras @ coeficientes
+            r2 = 1.0 - float(np.sum(residuo**2)) / float(np.sum(alvo**2))
+            vifs.append({"variavel": coluna, "vif": 1.0 / max(1.0 - r2, 1e-9)})
+    return {
+        "municipios_por_ano": municipios_por_ano.reset_index().rename(columns={"codigo_municipio": "municipios"}),
+        "anos_por_municipio_quantis": anos_por_municipio.quantile([0.1, 0.5, 0.9]).tolist(),
+        "autocorrelacao_lag1_mediana": float(np.nanmedian(autocorrelacoes)) if autocorrelacoes else np.nan,
+        "correlacao_media_desvio": heterocedasticidade,
+        "proporcao_razao_extrema": float(((razao < 0.3) | (razao > 2.0)).mean()),
+        "area_colhida_quantis": dados["area_colhida_lag"].quantile([0.1, 0.5, 0.9]).tolist(),
+        "proporcao_perda_total": float((dados[COLUNA_ALVO] == 0).mean()),
+        "vif": pd.DataFrame(vifs),
+    }
 
 
 def calcular_curva_limiar(observado, previsto, referencia, limiar_real, limiares):
@@ -275,16 +318,16 @@ def redigir_veredito(resultado_teste, config, origem_clima):
         f"(intervalo de 95 por cento de {formatar_numero(diferenca['ic95_inferior'])} a {formatar_numero(diferenca['ic95_superior'])})"
     )
     if codigo == "supera_baseline":
-        texto = f"O modelo **{nome}** supera a referencia ingenua (media dos 3 anos anteriores) no teste: {faixa}. Ele e o recomendado."
+        texto = f"O modelo **{nome}** supera a referencia ({resultado_teste['modelo_referencia']}) no teste: {faixa}. O intervalo reamostra anos inteiros e fica inteiramente abaixo de zero. Ele e o recomendado."
     elif codigo == "equivalente_ao_baseline":
         texto = (
-            f"O modelo **{nome}** NAO e estatisticamente melhor que a referencia ingenua no teste: {faixa}. "
-            "O intervalo inclui zero. Na pratica, a media dos 3 anos anteriores entrega o mesmo desempenho com muito menos complexidade."
+            f"O modelo **{nome}** NAO e estatisticamente melhor que a referencia no teste: {faixa}. "
+            "O intervalo, que reamostra anos inteiros, inclui zero. Ausencia de evidencia nao prova equivalencia, mas na pratica a referencia entrega desempenho comparavel com muito menos complexidade."
         )
     elif codigo == "pior_que_baseline":
         texto = (
-            f"O modelo **{nome}** e PIOR que a referencia ingenua no teste: {faixa}. "
-            "Com estas variaveis, a media dos 3 anos anteriores e a melhor opcao."
+            f"O modelo **{nome}** e PIOR que a referencia no teste: {faixa}. "
+            "Com estas variaveis, a referencia e a melhor opcao."
         )
     else:
         texto = "Nao foi possivel comparar estatisticamente o modelo com a referencia."
@@ -364,6 +407,9 @@ def gerar_eda_treino(treino, config, origem_clima):
         columns={"index": "variavel", COLUNA_ALVO: "spearman_rendimento", "razao_rendimento_historico": "spearman_razao"}
     )
     cobertura = dados["cobertura_clima"].mean() if "cobertura_clima" in dados.columns else np.nan
+    qualidade = analisar_qualidade_da_serie(dados)
+    q_area = qualidade["area_colhida_quantis"]
+    q_anos = qualidade["anos_por_municipio_quantis"]
 
     texto = f"""# Relatorio de Analise Exploratoria (somente treino)
 
@@ -393,7 +439,7 @@ O rendimento por ano mostra tendencia e dispersao entre municipios. A figura `fi
 
 ## Quebra de safra no treino
 
-Definicao: quebra ocorre quando o rendimento do ano fica abaixo de {config.limiar_quebra:.0%} da media dos tres anos anteriores disponiveis (com a defasagem de publicacao de {config.defasagem_publicacao_anos} ano(s)).
+Definicao: quebra ocorre quando o rendimento do ano fica abaixo de {config.limiar_quebra:.0%} da media dos tres anos mais recentes JA PUBLICADOS, isto e, os anos t menos {config.defasagem_publicacao_anos}, t menos {config.defasagem_publicacao_anos + 1} e t menos {config.defasagem_publicacao_anos + 2} (defasagem de publicacao da PAM).
 
 - Prevalencia de quebra no treino: {formatar_numero(prevalencia * 100, 1)} por cento das observacoes.
 
@@ -420,6 +466,22 @@ Correlacao de Spearman calculada apenas no treino. A coluna de razao compara o r
 Correlacao entre as proprias variaveis climaticas (identifica redundancia entre elas):
 
 ![Correlacao entre variaveis climaticas](figures/20_correlacao_entre_variaveis_climaticas_treino.png)
+
+## Qualidade e estrutura da serie
+
+- Painel desbalanceado: cada municipio tem de {formatar_numero(q_anos[0], 0)} a {formatar_numero(q_anos[2], 0)} anos de dados (quantis 10 e 90, mediana {formatar_numero(q_anos[1], 0)}). Municipios entram e saem conforme passam a plantar.
+- Area colhida defasada (ha), quantis 10, 50 e 90: {formatar_numero(q_area[0], 0)}, {formatar_numero(q_area[1], 0)} e {formatar_numero(q_area[2], 0)}. Municipios pequenos tem rendimento ruidoso; as metricas ponderadas por area estao no relatorio de comparacao.
+- Autocorrelacao de ordem 1 do rendimento dentro do municipio (mediana): {formatar_numero(qualidade['autocorrelacao_lag1_mediana'], 3)}. Valores altos indicam tendencia ou persistencia; a serie nao e estacionaria em nivel.
+- Correlacao de Spearman entre a media e o desvio padrao municipais: {formatar_numero(qualidade['correlacao_media_desvio'], 3)}. Valor positivo indica heterocedasticidade (variancia cresce com o nivel), o que justifica modelar a razao ao historico.
+- Proporcao de observacoes com razao ao historico fora de 0,3 a 2,0 (possiveis outliers): {qualidade['proporcao_razao_extrema']:.1%}. Perdas totais (rendimento zero com area plantada): {qualidade['proporcao_perda_total']:.1%}.
+
+Municipios por ano no treino:
+
+{tabela_markdown(qualidade['municipios_por_ano'], 0)}
+
+Multicolinearidade entre as variaveis climaticas (fator de inflacao da variancia; acima de 5 ou 10 indica redundancia forte):
+
+{tabela_markdown(qualidade['vif'], 2)}
 
 ## Observacoes e cuidados
 
@@ -462,6 +524,8 @@ def gerar_relatorio_comparacao(resultado_selecao, config, origem_clima):
     curva = resultado_selecao["curva_aprendizado"]
     plotar_curva_aprendizado(curva, pasta_figuras / "14_curva_de_aprendizado_treino_validacao.png")
     diagnostico_curva = diagnosticar_curva(curva)
+    resumo = resultado_selecao["resumo_otimizacao"]
+    ablacao = resultado_selecao["ablacao_clima"]
     parametros = resultado_selecao["parametros_otimizados"]
     texto_parametros = "\n".join(f"- {chave}: {valor}" for chave, valor in parametros.items()) or "- parametros padrao do modelo"
     texto = f"""# Comparacao Estatistica de Modelos
@@ -470,10 +534,12 @@ def gerar_relatorio_comparacao(resultado_selecao, config, origem_clima):
 
 ## Protocolo
 
-- Validacao walk-forward: para cada ano de validacao {resultado_selecao['anos_validacao']}, o modelo e ajustado somente com anos ate (ano de validacao menos {config.defasagem_publicacao_anos}) e avaliado no ano seguinte. Nao ha embaralhamento aleatorio.
+- Validacao walk-forward com retreino anual: para cada ano de validacao {resultado_selecao['anos_validacao']}, o modelo e ajustado somente com anos ate (ano de validacao menos {config.defasagem_publicacao_anos}) e avaliado naquele ano. Nao ha embaralhamento aleatorio. O teste usa exatamente o mesmo protocolo, entao validacao e teste sao comparaveis.
+- Alvo de modelagem: **{config.alvo_modelagem}**. Em "razao", o modelo preve rendimento dividido pela media historica do municipio e a previsao e reconvertida para kg/ha; isso evita que arvores subestimem anos novos por nao extrapolarem a tendencia tecnologica.
+- Baselines avaliados: media dos 3 anos publicados mais recentes, ultimo valor publicado e tendencia linear por municipio. A referencia usada nas comparacoes e o baseline de menor erro na validacao: **{resultado_selecao['modelo_referencia']}**.
 - Imputacao, escalonamento e ajuste dos modelos ocorrem dentro de Pipelines treinados apenas nas linhas de treino de cada dobra.
 - O conjunto de teste nao participou da selecao nem da otimizacao.
-- Metrica principal de escolha: erro absoluto medio fora da amostra. Metrica secundaria: raiz do erro quadratico medio.
+- Metrica de escolha e de otimizacao: erro absoluto medio fora da amostra (a mesma nos dois). A coluna ponderada pesa cada municipio pela area colhida, para que municipios pequenos e ruidosos nao dominem.
 
 ## Desempenho fora da amostra
 
@@ -481,9 +547,9 @@ def gerar_relatorio_comparacao(resultado_selecao, config, origem_clima):
 
 ![Comparacao](figures/06_comparacao_modelos_walk_forward.png)
 
-## Comparacao contra o baseline (media dos tres anos anteriores)
+## Comparacao contra o baseline ({resultado_selecao['modelo_referencia']})
 
-Diferenca media do erro absoluto (modelo menos baseline). Valores negativos indicam modelo melhor. O intervalo de confianca de 95 por cento vem de bootstrap por municipio ({config.n_bootstrap} reamostragens), que respeita a correlacao entre anos do mesmo municipio. O teste de Wilcoxon pareado usa a diferenca media por municipio.
+Diferenca media do erro absoluto (modelo menos baseline). Valores negativos indicam modelo melhor. O intervalo de 95 por cento vem de bootstrap que **reamostra anos inteiros** ({config.n_bootstrap} reamostragens), porque seca e geada atingem todos os municipios no mesmo ano e as observacoes de um ano nao sao independentes. Com poucos anos o intervalo e largo, e isso e honesto. As colunas `ic_por_municipio_*` mostram o intervalo que ignora essa dependencia (otimista, so informativo). `anos_em_que_supera` conta em quantos anos o modelo foi melhor. `skill_score_mse` e 1 menos o erro quadratico do modelo dividido pelo do baseline (positivo = melhor que o baseline; 0 = igual). O p do Wilcoxon e apenas informativo.
 
 {tabela_markdown(comparacao_baseline, 4)}
 
@@ -509,7 +575,7 @@ Erro em cada ano de validacao (mostra se um modelo so ganha em um ano especifico
 
 ## Curva de aprendizado (treino contra validacao)
 
-Para o modelo escolhido, o grafico mostra o erro no treino e na validacao conforme aumenta o numero de anos usados no treino.
+Para o modelo escolhido, o grafico mostra o erro de validacao conforme aumenta o numero de anos de treino. Todos os pontos usam as mesmas dobras. O erro de treino e in-sample e serve so de referencia.
 
 ![Curva de aprendizado](figures/14_curva_de_aprendizado_treino_validacao.png)
 
@@ -523,21 +589,31 @@ Diagnostico automatico: {diagnostico_curva}
 
 Modelo escolhido: **{resultado_selecao['modelo_escolhido']}**.
 
-Regra de decisao definida antes dos resultados: escolher o candidato de menor erro absoluto medio; se algum candidato mais simples tiver diferenca cujo intervalo de confianca contem zero e teste de Wilcoxon sem evidencia (valor p maior ou igual a 0,05), preferir o mais simples.
+Regra de decisao definida antes dos resultados: escolher o candidato de menor erro absoluto medio; se um candidato mais simples for **comprovadamente equivalente** (teste de equivalencia TOST: o intervalo da diferenca, com nivel ajustado pelo numero de comparacoes, cabe inteiro dentro de mais ou menos {config.margem_equivalencia:.0%} do erro), preferir o mais simples. Nao basta o intervalo conter zero: isso e ausencia de evidencia, nao equivalencia.
 
 ## Otimizacao de hiperparametros (Optuna)
 
 - Algoritmo de busca: TPE com semente {config.semente}. Tentativas: {config.n_trials}.
-- Objetivo: raiz do erro quadratico medio medio nas dobras walk-forward.
-- Resultado com parametros padrao: {formatar_numero(resultado_selecao['rmse_walk_forward_padrao'])} kg/ha.
-- Melhor resultado encontrado: {formatar_numero(resultado_selecao['rmse_walk_forward_otimizado'])} kg/ha.
-- Parametros otimizados adotados: {"sim" if resultado_selecao['usou_parametros_otimizados'] else "nao (padrao mantido por nao haver ganho)"}.
+- Objetivo: erro absoluto medio (mesmo criterio da selecao) nas dobras de otimizacao {resumo['anos_otimizacao']}.
+- Padrao nas dobras de otimizacao: {formatar_numero(resumo['mae_otimizacao_padrao'])} kg/ha. Melhor da busca: {formatar_numero(resumo['mae_otimizacao_otimizado'])} kg/ha (otimista, pois foi escolhido entre {config.n_trials} tentativas).
+- Confirmacao fora da busca no ano {resumo['ano_confirmacao']}: padrao {formatar_numero(resumo['mae_confirmacao_padrao'])} kg/ha contra otimizado {formatar_numero(resumo['mae_confirmacao_otimizado'])} kg/ha.
+- Parametros otimizados adotados: {"sim (venceram no ano de confirmacao)" if resultado_selecao['usou_parametros_otimizados'] else "nao (padrao mantido: a busca nao foi confirmada fora das dobras usadas para otimizar)"}.
 
 Hiperparametros finais:
 
 {texto_parametros}
 
-Aviso: o resultado da otimizacao e medido nas mesmas dobras usadas para buscar os parametros, entao e otimista. A medida honesta de generalizacao e a avaliacao unica no teste.
+## Ablacao: o clima ajuda?
+
+Mesmo modelo e mesmos parametros, com e sem as variaveis climaticas (somente historico do rendimento e localizacao). Diferenca negativa em `diferenca_media_erro_abs_kgha` significa que o clima reduz o erro.
+
+{tabela_markdown(ablacao['metricas'], 2)}
+
+{tabela_markdown(ablacao['comparacao'], 3)}
+
+## Aviso
+
+A validacao e usada para escolher o modelo, os parametros e a referencia, entao seus numeros sao otimistas. A medida de generalizacao e o teste, que deve ser consultado uma unica vez por decisao de modelagem; o registro de consultas esta em `models/registro_avaliacoes_teste.jsonl`.
 """
     caminho = config.caminho("reports", "comparacao_estatistica_modelos.md")
     caminho.write_text(texto, encoding="utf-8")
@@ -598,7 +674,7 @@ def gerar_relatorio_final(resultado_selecao, resultado_teste, config, origem_cli
     comparativo = pd.DataFrame(
         [
             {"modelo": resultado_teste["nome_modelo"], **{k: v for k, v in metricas.items()}},
-            {"modelo": MODELO_REFERENCIA, **{k: v for k, v in metricas_base.items()}},
+            {"modelo": resultado_teste["modelo_referencia"], **{k: v for k, v in metricas_base.items()}},
         ]
     )
     quebra_modelo = resultado_teste["metricas_quebra_modelo"]
@@ -606,7 +682,7 @@ def gerar_relatorio_final(resultado_selecao, resultado_teste, config, origem_cli
     tabela_quebra = pd.DataFrame(
         [
             {"modelo": resultado_teste["nome_modelo"], **{k: (v if v is not None else np.nan) for k, v in quebra_modelo.items()}},
-            {"modelo": MODELO_REFERENCIA, **{k: (v if v is not None else np.nan) for k, v in quebra_base.items()}},
+            {"modelo": resultado_teste["modelo_referencia"], **{k: (v if v is not None else np.nan) for k, v in quebra_base.items()}},
         ]
     )[["modelo", "n_avaliados", "prevalencia_quebra_real", "verdadeiro_positivo", "falso_positivo", "falso_negativo", "precisao", "revocacao", "f1"]]
 
@@ -618,7 +694,7 @@ def gerar_relatorio_final(resultado_selecao, resultado_teste, config, origem_cli
 
     limiares = np.round(np.linspace(0.6, 1.15, 45), 4)
     previsoes_wf = resultado_selecao["previsoes_walk_forward"]
-    oof_modelo = previsoes_wf[previsoes_wf["modelo"] == resultado_teste["nome_modelo"]]
+    oof_modelo = resultado_selecao["previsoes_escolhido_parametros_finais"]
     curva_validacao = calcular_curva_limiar(
         oof_modelo["observado"], oof_modelo["previsto"], oof_modelo["referencia"], config.limiar_quebra, limiares
     )
@@ -643,6 +719,15 @@ def gerar_relatorio_final(resultado_selecao, resultado_teste, config, origem_cli
     else:
         tabela_alerta = pd.DataFrame()
     veredito = redigir_veredito(resultado_teste, config, origem_clima)
+    cvt = resultado_teste["comparacao_validacao_teste"]
+    rk = resultado_teste["ranking_do_alerta"]
+    registro_consultas = resultado_teste.get("consultas_anteriores_ao_teste", "ver models/registro_avaliacoes_teste.jsonl")
+    experimental = (
+        "\n\n**Cultura experimental:** a janela do ciclo desta cultura e uma aproximacao e a PAM mistura safras; "
+        "nao interprete como resultado validado."
+        if config.cultura_experimental()
+        else ""
+    )
     if fronteira is None:
         texto_fronteira = "Figura 2D nao gerada: poucos exemplos de quebra no treino final."
     else:
@@ -657,24 +742,30 @@ def gerar_relatorio_final(resultado_selecao, resultado_teste, config, origem_cli
 
 ## Resumo e veredito
 
-Melhor modelo candidato: **{resultado_teste['nome_modelo']}** (escolhido na validacao, com justificativa em `comparacao_estatistica_modelos.md`).
+Melhor modelo candidato: **{resultado_teste['nome_modelo']}** (escolhido na validacao, com justificativa em `comparacao_estatistica_modelos.md`). Referencia: **{resultado_teste['modelo_referencia']}**.{experimental}
 
 {veredito}
 
-Erro absoluto medio no teste: modelo {formatar_numero(resultado_teste['metricas_teste']['mae_kgha'])} kg/ha contra {formatar_numero(resultado_teste['metricas_teste_baseline']['mae_kgha'])} kg/ha da referencia ingenua.
+Erro absoluto medio no teste: modelo {formatar_numero(resultado_teste['metricas_teste']['mae_kgha'])} kg/ha contra {formatar_numero(resultado_teste['metricas_teste_baseline']['mae_kgha'])} kg/ha da referencia.
 
 ## Protocolo de avaliacao
 
 - Modelo: **{resultado_teste['nome_modelo']}**, selecionado e otimizado somente com treino e validacao.
-- Treino final: anos {resultado_teste['anos_treino_final'][0]} a {resultado_teste['anos_treino_final'][1]} ({resultado_teste['n_treino_final']} observacoes). Regra: usar apenas anos ate (primeiro ano de teste menos {config.defasagem_publicacao_anos}), coerente com o atraso de publicacao da PAM.
-- Teste temporal intocado: anos {resultado_teste['anos_teste']} ({resultado_teste['n_teste']} observacoes), avaliado uma unica vez.
+- Protocolo do teste: {resultado_teste['protocolo_teste']}. E o mesmo da validacao (retreino anual), entao os erros sao comparaveis. O modelo do ultimo ano de teste usa treino ate {resultado_teste['anos_treino_final'][1]} ({resultado_teste['n_treino_final']} observacoes).
+- Anos de teste: {resultado_teste['anos_teste']} ({resultado_teste['n_teste']} observacoes). Hiperparametros e escolhas foram feitos sem olhar o teste; consultas anteriores ao teste com estes dados: {registro_consultas}.
 - Hiperparametros: {resultado_teste['parametros'] or 'padrao'}.
 
 ## Metricas no teste
 
 {tabela_markdown(comparativo, 3)}
 
-Intervalos de confianca de 95 por cento (bootstrap por municipio):
+Skill score de MSE contra a referencia: {formatar_numero(resultado_teste['diferenca_vs_baseline_teste']['skill_score_mse'], 3)} (positivo = melhor que a referencia). MAE ponderado pela area colhida: modelo {formatar_numero(metricas['mae_ponderado_area_kgha'])} kg/ha, referencia {formatar_numero(metricas_base['mae_ponderado_area_kgha'])} kg/ha. O R2 agregado e inflado pela variancia entre municipios e pela tendencia, entao o skill score e a medida mais honesta.
+
+Validacao contra teste (diferenca grande indica sobreajuste da selecao): RMSE validacao {formatar_numero(cvt['rmse_validacao_kgha'])} kg/ha, RMSE teste {formatar_numero(cvt['rmse_teste_kgha'])} kg/ha (razao {formatar_numero(cvt['razao_rmse_teste_sobre_validacao'], 2)}).
+
+Em quantos anos de teste o modelo superou a referencia: {resultado_teste['diferenca_vs_baseline_teste']['anos_em_que_supera']} de {resultado_teste['diferenca_vs_baseline_teste']['n_anos']}.
+
+Intervalos de confianca de 95 por cento (bootstrap que reamostra ANOS inteiros, pois os municipios de um mesmo ano sao correlacionados; com poucos anos o intervalo e amplo):
 
 - Erro absoluto medio: {formatar_numero(intervalos['mae_kgha']['estimativa'])} kg/ha (de {formatar_numero(intervalos['mae_kgha']['ic95_inferior'])} a {formatar_numero(intervalos['mae_kgha']['ic95_superior'])}).
 - Raiz do erro quadratico medio: {formatar_numero(intervalos['rmse_kgha']['estimativa'])} kg/ha (de {formatar_numero(intervalos['rmse_kgha']['ic95_inferior'])} a {formatar_numero(intervalos['rmse_kgha']['ic95_superior'])}).
@@ -684,9 +775,27 @@ Metricas por ano de teste:
 
 {tabela_markdown(resultado_teste['metricas_por_ano'], 3)}
 
+Metricas conforme a disponibilidade de clima (clima_ausente igual a 1 significa que a linha nao tinha clima utilizavel):
+
+{tabela_markdown(resultado_teste['metricas_por_disponibilidade_de_clima'], 3)}
+
+## O clima ajuda? (ablacao no teste)
+
+Erro do mesmo modelo usando so historico e localizacao: MAE {formatar_numero(resultado_teste['metricas_teste_somente_historico']['mae_kgha'])} kg/ha, contra {formatar_numero(metricas['mae_kgha'])} kg/ha com clima.
+
+{tabela_markdown(resultado_teste['ablacao_clima_teste'], 3)}
+
+## Deriva das variaveis entre treino e teste
+
+Estatistica de Kolmogorov-Smirnov por variavel (quanto maior, mais a distribuicao no teste difere do treino). Mostra as 8 maiores:
+
+{tabela_markdown(resultado_teste['deriva_das_variaveis'].head(8), 3)}
+
 ## Deteccao de quebra de safra
 
-Quebra: rendimento abaixo de {config.limiar_quebra:.0%} da media dos tres anos anteriores disponiveis. Alerta do modelo: previsao abaixo do mesmo limiar. O limiar foi fixado antes de qualquer resultado. O baseline nunca emite alerta por construcao, pois sua previsao e a propria media de referencia.
+Quebra: rendimento abaixo de {config.limiar_quebra:.0%} da media dos tres anos mais recentes ja publicados (t menos {config.defasagem_publicacao_anos} a t menos {config.defasagem_publicacao_anos + 2}). Alerta do modelo: previsao abaixo do mesmo limiar. O limiar de quebra foi fixado antes de qualquer resultado. O baseline da media nunca emite alerta por construcao.
+
+Qualidade do ranking de risco (independe do limiar de alerta): prevalencia {formatar_numero(rk['prevalencia'], 3)}, PR-AUC {formatar_numero(rk['pr_auc'], 3)} (um sorteio aleatorio teria PR-AUC igual a prevalencia; razao {formatar_numero(rk['pr_auc_sobre_prevalencia'], 2)}), ROC-AUC {formatar_numero(rk['roc_auc'], 3)}. Nao ha classificador probabilistico calibrado nem Brier: o alerta e uma regra de limiar sobre a regressao. Com poucos anos de teste e poucas quebras, precisao e revocacao variam muito.
 
 {tabela_markdown(tabela_quebra, 3)}
 
@@ -733,7 +842,9 @@ Fronteira ilustrativa com um classificador simples em duas variaveis climaticas 
 ## Limitacoes
 
 - Mudancas de regime fora do periodo de treino (novas cultivares, secas extremas sem precedente) tendem a gerar erros maiores.
-- O pareamento usa a estacao mais proxima com cobertura suficiente; em regioes com poucas estacoes a distancia pode ser grande (variavel `distancia_estacao_km`).
+- O pareamento usa uma estacao principal por municipio (a utilizavel em mais anos), com reserva nos anos em que ela falha; em regioes com poucas estacoes a distancia pode chegar a {config.distancia_maxima_km:.0f} km e a chuva decorrela em dezenas de km, o que atenua o efeito climatico. A distancia NAO e usada como variavel (seria proxy de epoca).
+- Sem fenologia mensal, deficit hidrico, ENSO, NDVI ou solo; o clima agregado do ciclo dilui veranicos na floracao.
+- Perdas totais (rendimento zero com area plantada) sao mantidas como quebra; o SIDRA marca zero verdadeiro com hifen.
 - A PAM e publicada com atraso; a defasagem de {config.defasagem_publicacao_anos} ano(s) e uma escolha conservadora e configuravel.
 - A taxa de quebra no teste pode diferir da do treino; compare precisao e revocacao com a prevalencia.
 """
