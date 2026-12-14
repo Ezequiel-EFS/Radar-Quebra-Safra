@@ -5,9 +5,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy import stats
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import roc_auc_score
 
-from src.features_sem_vazamento import COLUNA_ALVO, COLUNAS_PREDITORAS
+from src.features_sem_vazamento import COLUNA_ALVO, COLUNAS_ANOMALIA, COLUNAS_PREDITORAS
+from src.limpeza_e_pareamento import COLUNAS_CLIMA
 from src.selecao_e_optuna import MODELO_REFERENCIA
+from src.treino_e_avaliacao import metricas_de_alerta
 
 
 def formatar_numero(valor, casas=2):
@@ -55,6 +60,237 @@ def aviso_clima(origem_clima):
             "do pipeline. As metricas climaticas e de desempenho nao tem validade cientifica.\n\n"
         )
     return ""
+
+
+def plotar_forest_diferencas(comparacao, caminho):
+    quadro = comparacao.reset_index(drop=True)
+    figura, eixo = plt.subplots(figsize=(7, 1.2 + 0.8 * len(quadro)))
+    posicoes = np.arange(len(quadro))
+    medias = quadro["diferenca_media_erro_abs_kgha"].to_numpy(dtype=float)
+    inferior = medias - quadro["ic95_inferior"].to_numpy(dtype=float)
+    superior = quadro["ic95_superior"].to_numpy(dtype=float) - medias
+    eixo.errorbar(medias, posicoes, xerr=[inferior, superior], fmt="o", capsize=4)
+    eixo.axvline(0.0, color="red", linestyle="--")
+    eixo.set_yticks(posicoes)
+    eixo.set_yticklabels(quadro["modelo"])
+    eixo.set_xlabel("Diferenca do erro absoluto medio contra o baseline (kg/ha). Negativo = modelo melhor")
+    eixo.set_title("Diferenca contra o baseline com intervalo de 95 por cento")
+    salvar_figura(figura, caminho)
+
+
+def plotar_distribuicao_erros(previsoes, caminho):
+    nomes = list(previsoes["modelo"].unique())
+    dados = [previsoes.loc[previsoes["modelo"] == nome, "erro_absoluto"].to_numpy() for nome in nomes]
+    figura, eixo = plt.subplots(figsize=(8, 4.5))
+    eixo.boxplot(dados, tick_labels=nomes, showfliers=False, showmeans=True)
+    eixo.set_ylabel("Erro absoluto (kg/ha)")
+    eixo.set_title("Distribuicao do erro por modelo (validacao walk-forward)")
+    eixo.tick_params(axis="x", rotation=15)
+    salvar_figura(figura, caminho)
+
+
+def plotar_rmse_por_dobra(previsoes, caminho):
+    nomes = list(previsoes["modelo"].unique())
+    anos = sorted(previsoes["ano"].unique())
+    figura, eixo = plt.subplots(figsize=(8, 4.5))
+    largura = 0.8 / len(nomes)
+    for indice, nome in enumerate(nomes):
+        valores = []
+        for ano in anos:
+            grupo = previsoes[(previsoes["modelo"] == nome) & (previsoes["ano"] == ano)]
+            valores.append(float(np.sqrt(grupo["erro_quadratico"].mean())) if len(grupo) else np.nan)
+        eixo.bar(np.arange(len(anos)) + indice * largura, valores, width=largura, label=nome)
+    eixo.set_xticks(np.arange(len(anos)) + 0.4 - largura / 2)
+    eixo.set_xticklabels([str(a) for a in anos])
+    eixo.set_ylabel("Raiz do erro quadratico medio (kg/ha)")
+    eixo.set_title("Erro por ano de validacao")
+    eixo.legend(fontsize=8)
+    salvar_figura(figura, caminho)
+
+
+def plotar_curva_aprendizado(curva, caminho):
+    figura, eixo = plt.subplots(figsize=(7, 4.5))
+    eixo.plot(curva["n_anos_treino"], curva["rmse_treino"], marker="o", label="treino")
+    eixo.plot(curva["n_anos_treino"], curva["rmse_validacao"], marker="o", label="validacao")
+    desvio = curva["desvio_validacao"].fillna(0.0)
+    eixo.fill_between(
+        curva["n_anos_treino"], curva["rmse_validacao"] - desvio, curva["rmse_validacao"] + desvio, alpha=0.2
+    )
+    eixo.set_xlabel("Numero de anos usados no treino (os mais recentes antes da validacao)")
+    eixo.set_ylabel("Raiz do erro quadratico medio (kg/ha)")
+    eixo.set_title("Curva de aprendizado: treino contra validacao")
+    eixo.legend()
+    salvar_figura(figura, caminho)
+
+
+def diagnosticar_curva(curva):
+    if curva is None or len(curva) < 2:
+        return "Curva com poucos pontos: nao foi possivel diagnosticar."
+    ultimo = curva.iloc[-1]
+    anterior = curva.iloc[-2]
+    lacuna = float(ultimo["rmse_validacao"] - ultimo["rmse_treino"])
+    lacuna_relativa = lacuna / float(ultimo["rmse_validacao"]) if ultimo["rmse_validacao"] > 0 else np.nan
+    melhora = (
+        float(anterior["rmse_validacao"] - ultimo["rmse_validacao"]) / float(anterior["rmse_validacao"])
+        if anterior["rmse_validacao"] > 0
+        else np.nan
+    )
+    frases = []
+    if np.isfinite(lacuna_relativa) and lacuna_relativa > 0.30:
+        frases.append(
+            f"A validacao fica {lacuna_relativa:.0%} acima do treino: ha sobreajuste. Regularizacao mais forte ou um modelo mais simples tende a ajudar."
+        )
+    elif np.isfinite(lacuna_relativa) and lacuna_relativa < 0.10:
+        frases.append(
+            "Treino e validacao tem erros proximos: nao ha sobreajuste relevante. O erro restante vem de informacao que as variaveis nao capturam, nao de falta de ajuste."
+        )
+    else:
+        frases.append(f"A validacao fica {lacuna_relativa:.0%} acima do treino: sobreajuste moderado.")
+    if np.isfinite(melhora) and melhora > 0.02:
+        frases.append("O erro de validacao ainda cai ao adicionar anos: mais dados historicos devem ajudar.")
+    else:
+        frases.append("O erro de validacao estabilizou: adicionar mais anos antigos traria pouco ganho.")
+    return " ".join(frases)
+
+
+def calcular_curva_limiar(observado, previsto, referencia, limiar_real, limiares):
+    linhas = []
+    for limiar in limiares:
+        metricas = metricas_de_alerta(observado, previsto, referencia, limiar_real, limiar)
+        linhas.append(metricas)
+    return pd.DataFrame(linhas)
+
+
+def plotar_curva_limiar(curva_validacao, curva_teste, limiar_real, limiar_otimo, caminho):
+    figura, eixos = plt.subplots(1, 2, figsize=(11, 4.5), sharex=True)
+    for eixo, coluna, titulo in ((eixos[0], "precisao", "Precisao"), (eixos[1], "revocacao", "Revocacao")):
+        eixo.plot(curva_validacao["limiar_alerta"], curva_validacao[coluna], label="validacao (walk-forward)")
+        eixo.plot(curva_teste["limiar_alerta"], curva_teste[coluna], linestyle="--", label="teste")
+        eixo.axvline(limiar_real, color="gray", linestyle=":", label="limiar de quebra real")
+        if limiar_otimo is not None:
+            eixo.axvline(limiar_otimo, color="red", linestyle="-.", label="limiar de alerta escolhido na validacao")
+        eixo.set_xlabel("Limiar de alerta (fracao da media historica)")
+        eixo.set_ylabel(titulo)
+        eixo.set_title(f"{titulo} contra o limiar de alerta")
+        eixo.legend(fontsize=7)
+    salvar_figura(figura, caminho)
+
+
+def plotar_quadrantes_decisao(residuos, limiar, caminho):
+    quadro = residuos[residuos["rendimento_media_3a"] > 0].copy()
+    quadro["x"] = quadro["previsto"] / quadro["rendimento_media_3a"]
+    quadro["y"] = quadro["observado"] / quadro["rendimento_media_3a"]
+    real = quadro["y"] < limiar
+    alerta = quadro["x"] < limiar
+    classes = [
+        ("acerto: quebra detectada", real & alerta, "tab:green"),
+        ("alarme falso", ~real & alerta, "tab:orange"),
+        ("quebra nao detectada", real & ~alerta, "tab:red"),
+        ("acerto: sem quebra", ~real & ~alerta, "lightgray"),
+    ]
+    figura, eixo = plt.subplots(figsize=(7, 6.5))
+    for nome, mascara, cor in classes:
+        eixo.scatter(quadro.loc[mascara, "x"], quadro.loc[mascara, "y"], s=9, alpha=0.6, color=cor, label=f"{nome} ({int(mascara.sum())})")
+    eixo.axvline(limiar, color="black", linestyle="--")
+    eixo.axhline(limiar, color="black", linestyle="--")
+    eixo.set_xlim(0.2, 2.0)
+    eixo.set_ylim(0.0, 2.2)
+    eixo.set_xlabel("Previsto dividido pela media historica")
+    eixo.set_ylabel("Observado dividido pela media historica")
+    eixo.set_title("Fronteira de decisao do alerta de quebra (teste)")
+    eixo.legend(fontsize=8, loc="upper right")
+    salvar_figura(figura, caminho)
+
+
+def plotar_fronteira_2d(treino_final, teste, config, caminho):
+    candidatas = [coluna for coluna in COLUNAS_ANOMALIA if coluna in treino_final.columns]
+    base = treino_final[candidatas + ["quebra_real"]].dropna(subset=["quebra_real"])
+    if base["quebra_real"].nunique() < 2 or len(base) < 50:
+        return None
+    forca = {}
+    for coluna in candidatas:
+        par = base[[coluna, "quebra_real"]].dropna()
+        if len(par) > 30 and par[coluna].nunique() > 1:
+            forca[coluna] = abs(float(par[coluna].corr(par["quebra_real"], method="spearman")))
+    escolhidas = [c for c, _ in sorted(forca.items(), key=lambda item: -item[1] if np.isfinite(item[1]) else 0)[:2]]
+    if len(escolhidas) < 2:
+        return None
+    classificador = HistGradientBoostingClassifier(max_depth=3, max_iter=100, random_state=config.semente)
+    classificador.fit(base[escolhidas], base["quebra_real"].astype(int))
+    primeiro = np.nanpercentile(base[escolhidas[0]], [1, 99])
+    segundo = np.nanpercentile(base[escolhidas[1]], [1, 99])
+    grade_x, grade_y = np.meshgrid(np.linspace(primeiro[0], primeiro[1], 200), np.linspace(segundo[0], segundo[1], 200))
+    pontos = pd.DataFrame({escolhidas[0]: grade_x.ravel(), escolhidas[1]: grade_y.ravel()})
+    probabilidade = classificador.predict_proba(pontos)[:, 1].reshape(grade_x.shape)
+    figura, eixo = plt.subplots(figsize=(7.5, 6))
+    mapa = eixo.contourf(grade_x, grade_y, probabilidade, levels=20, cmap="RdYlGn_r", alpha=0.75)
+    eixo.contour(grade_x, grade_y, probabilidade, levels=[0.5], colors="black", linewidths=2)
+    figura.colorbar(mapa, ax=eixo, label="Probabilidade estimada de quebra")
+    teste_valido = teste[escolhidas + ["quebra_real"]].dropna()
+    if len(teste_valido) > 600:
+        teste_valido = teste_valido.sample(600, random_state=config.semente)
+    eixo.scatter(
+        teste_valido[escolhidas[0]], teste_valido[escolhidas[1]], c=teste_valido["quebra_real"], cmap="coolwarm", edgecolor="k", s=14
+    )
+    eixo.set_xlabel(escolhidas[0])
+    eixo.set_ylabel(escolhidas[1])
+    eixo.set_title("Fronteira de decisao ilustrativa (2 variaveis climaticas)")
+    salvar_figura(figura, caminho)
+    auc = np.nan
+    avaliacao = teste[escolhidas + ["quebra_real"]].dropna(subset=["quebra_real"])
+    if avaliacao["quebra_real"].nunique() == 2:
+        auc = float(roc_auc_score(avaliacao["quebra_real"].astype(int), classificador.predict_proba(avaliacao[escolhidas])[:, 1]))
+    return {"variaveis": escolhidas, "auc_teste": auc}
+
+
+def plotar_qqplot(residuos, caminho):
+    figura, eixo = plt.subplots(figsize=(6, 6))
+    stats.probplot(residuos["residuo"].dropna(), dist="norm", plot=eixo)
+    eixo.set_title("Teste: grafico quantil-quantil dos residuos")
+    salvar_figura(figura, caminho)
+
+
+def plotar_correlacao_clima(treino, caminho):
+    matriz = treino[COLUNAS_CLIMA].corr(method="spearman")
+    figura, eixo = plt.subplots(figsize=(8, 7))
+    imagem = eixo.imshow(matriz.to_numpy(), vmin=-1, vmax=1, cmap="coolwarm")
+    eixo.set_xticks(range(len(matriz.columns)))
+    eixo.set_yticks(range(len(matriz.columns)))
+    eixo.set_xticklabels(matriz.columns, rotation=60, ha="right", fontsize=8)
+    eixo.set_yticklabels(matriz.columns, fontsize=8)
+    for linha in range(len(matriz)):
+        for coluna in range(len(matriz)):
+            eixo.text(coluna, linha, f"{matriz.iloc[linha, coluna]:.2f}", ha="center", va="center", fontsize=7)
+    figura.colorbar(imagem, ax=eixo)
+    eixo.set_title("Correlacao de Spearman entre variaveis climaticas (treino)")
+    salvar_figura(figura, caminho)
+
+
+def redigir_veredito(resultado_teste, config, origem_clima):
+    nome = resultado_teste["nome_modelo"]
+    diferenca = resultado_teste["diferenca_vs_baseline_teste"]
+    codigo = resultado_teste["veredito"]
+    faixa = (
+        f"diferenca media do erro absoluto de {formatar_numero(diferenca['estimativa'])} kg/ha "
+        f"(intervalo de 95 por cento de {formatar_numero(diferenca['ic95_inferior'])} a {formatar_numero(diferenca['ic95_superior'])})"
+    )
+    if codigo == "supera_baseline":
+        texto = f"O modelo **{nome}** supera a referencia ingenua (media dos 3 anos anteriores) no teste: {faixa}. Ele e o recomendado."
+    elif codigo == "equivalente_ao_baseline":
+        texto = (
+            f"O modelo **{nome}** NAO e estatisticamente melhor que a referencia ingenua no teste: {faixa}. "
+            "O intervalo inclui zero. Na pratica, a media dos 3 anos anteriores entrega o mesmo desempenho com muito menos complexidade."
+        )
+    elif codigo == "pior_que_baseline":
+        texto = (
+            f"O modelo **{nome}** e PIOR que a referencia ingenua no teste: {faixa}. "
+            "Com estas variaveis, a media dos 3 anos anteriores e a melhor opcao."
+        )
+    else:
+        texto = "Nao foi possivel comparar estatisticamente o modelo com a referencia."
+    if origem_clima == "sintetico_apenas_teste":
+        texto += " ATENCAO: o clima desta execucao e sintetico, entao este veredito nao vale para a realidade."
+    return texto
 
 
 def gerar_eda_treino(treino, config, origem_clima):
@@ -115,6 +351,8 @@ def gerar_eda_treino(treino, config, origem_clima):
     eixo.set_title("Chuva e rendimento relativo (treino)")
     eixo.legend()
     salvar_figura(figura, pasta_figuras / "05_anomalia_chuva_vs_razao_treino.png")
+
+    plotar_correlacao_clima(dados, pasta_figuras / "20_correlacao_entre_variaveis_climaticas_treino.png")
 
     descritivas = dados[[COLUNA_ALVO, "area_colhida_lag", "clima_precip_total_mm", "clima_tmax_media_c", "clima_dias_secos_max"]].describe().T
     descritivas = descritivas.reset_index().rename(columns={"index": "variavel"})
@@ -179,6 +417,10 @@ Correlacao de Spearman calculada apenas no treino. A coluna de razao compara o r
 
 ![Chuva e razao](figures/05_anomalia_chuva_vs_razao_treino.png)
 
+Correlacao entre as proprias variaveis climaticas (identifica redundancia entre elas):
+
+![Correlacao entre variaveis climaticas](figures/20_correlacao_entre_variaveis_climaticas_treino.png)
+
 ## Observacoes e cuidados
 
 - Todas as variaveis defasadas do alvo usam deslocamento de {config.defasagem_publicacao_anos} ano(s), refletindo a data de publicacao da PAM.
@@ -213,6 +455,13 @@ def gerar_relatorio_comparacao(resultado_selecao, config, origem_clima):
         eixo.set_title("Convergencia da otimizacao")
         salvar_figura(figura, pasta_figuras / "07_convergencia_optuna.png")
 
+    previsoes_wf = resultado_selecao["previsoes_walk_forward"]
+    plotar_forest_diferencas(comparacao_baseline, pasta_figuras / "08_forest_diferenca_vs_baseline.png")
+    plotar_distribuicao_erros(previsoes_wf, pasta_figuras / "09_distribuicao_erro_por_modelo.png")
+    plotar_rmse_por_dobra(previsoes_wf, pasta_figuras / "15_rmse_por_dobra_walk_forward.png")
+    curva = resultado_selecao["curva_aprendizado"]
+    plotar_curva_aprendizado(curva, pasta_figuras / "14_curva_de_aprendizado_treino_validacao.png")
+    diagnostico_curva = diagnosticar_curva(curva)
     parametros = resultado_selecao["parametros_otimizados"]
     texto_parametros = "\n".join(f"- {chave}: {valor}" for chave, valor in parametros.items()) or "- parametros padrao do modelo"
     texto = f"""# Comparacao Estatistica de Modelos
@@ -243,6 +492,30 @@ Diferenca media do erro absoluto (modelo menos baseline). Valores negativos indi
 Referencia: modelo com menor erro absoluto medio ({resultado_selecao['modelo_menor_mae']}).
 
 {tabela_markdown(comparacao_candidatos, 4)}
+
+## Graficos da analise estatistica
+
+Diferenca contra o baseline com intervalo de 95 por cento. Se a barra cruza a linha vermelha em zero, nao ha diferenca estatistica:
+
+![Forest plot](figures/08_forest_diferenca_vs_baseline.png)
+
+Distribuicao do erro absoluto por modelo (a caixa mostra os quartis, o triangulo a media):
+
+![Distribuicao do erro](figures/09_distribuicao_erro_por_modelo.png)
+
+Erro em cada ano de validacao (mostra se um modelo so ganha em um ano especifico):
+
+![Erro por dobra](figures/15_rmse_por_dobra_walk_forward.png)
+
+## Curva de aprendizado (treino contra validacao)
+
+Para o modelo escolhido, o grafico mostra o erro no treino e na validacao conforme aumenta o numero de anos usados no treino.
+
+![Curva de aprendizado](figures/14_curva_de_aprendizado_treino_validacao.png)
+
+Diagnostico automatico: {diagnostico_curva}
+
+{tabela_markdown(curva, 1)}
 
 ## Decisao
 
@@ -343,9 +616,52 @@ def gerar_relatorio_final(resultado_selecao, resultado_teste, config, origem_cli
         else np.nan
     )
 
+    limiares = np.round(np.linspace(0.6, 1.15, 45), 4)
+    previsoes_wf = resultado_selecao["previsoes_walk_forward"]
+    oof_modelo = previsoes_wf[previsoes_wf["modelo"] == resultado_teste["nome_modelo"]]
+    curva_validacao = calcular_curva_limiar(
+        oof_modelo["observado"], oof_modelo["previsto"], oof_modelo["referencia"], config.limiar_quebra, limiares
+    )
+    curva_teste = calcular_curva_limiar(
+        residuos["observado"], residuos["previsto"], residuos["rendimento_media_3a"], config.limiar_quebra, limiares
+    )
+    candidatos_f1 = curva_validacao.dropna(subset=["f1"])
+    limiar_otimo = float(candidatos_f1.sort_values("f1", ascending=False).iloc[0]["limiar_alerta"]) if len(candidatos_f1) else None
+    plotar_curva_limiar(curva_validacao, curva_teste, config.limiar_quebra, limiar_otimo, pasta_figuras / "17_precisao_revocacao_vs_limiar_alerta.png")
+    plotar_quadrantes_decisao(residuos, config.limiar_quebra, pasta_figuras / "16_fronteira_decisao_quebra_quadrantes.png")
+    plotar_qqplot(residuos, pasta_figuras / "19_qqplot_residuos_teste.png")
+    fronteira = plotar_fronteira_2d(
+        resultado_teste["treino_final"], resultado_teste["teste"], config, pasta_figuras / "18_fronteira_decisao_2d_ilustrativa.png"
+    )
+    if limiar_otimo is not None:
+        alerta_otimo = metricas_de_alerta(
+            residuos["observado"], residuos["previsto"], residuos["rendimento_media_3a"], config.limiar_quebra, limiar_otimo
+        )
+        tabela_alerta = pd.DataFrame([alerta_otimo])[
+            ["limiar_alerta", "verdadeiro_positivo", "falso_positivo", "falso_negativo", "precisao", "revocacao", "f1"]
+        ]
+    else:
+        tabela_alerta = pd.DataFrame()
+    veredito = redigir_veredito(resultado_teste, config, origem_clima)
+    if fronteira is None:
+        texto_fronteira = "Figura 2D nao gerada: poucos exemplos de quebra no treino final."
+    else:
+        texto_fronteira = (
+            f"Variaveis escolhidas pela correlacao no treino: {fronteira['variaveis'][0]} e {fronteira['variaveis'][1]}. "
+            f"AUC ilustrativa no teste: {formatar_numero(fronteira['auc_teste'], 3)}."
+        )
+
     texto = f"""# Relatorio Final de Avaliacao
 
 {aviso_clima(origem_clima)}Cultura: {config.cultura}. UF: {config.uf.upper()}. Origem do clima: {origem_clima}.
+
+## Resumo e veredito
+
+Melhor modelo candidato: **{resultado_teste['nome_modelo']}** (escolhido na validacao, com justificativa em `comparacao_estatistica_modelos.md`).
+
+{veredito}
+
+Erro absoluto medio no teste: modelo {formatar_numero(resultado_teste['metricas_teste']['mae_kgha'])} kg/ha contra {formatar_numero(resultado_teste['metricas_teste_baseline']['mae_kgha'])} kg/ha da referencia ingenua.
 
 ## Protocolo de avaliacao
 
@@ -374,6 +690,24 @@ Quebra: rendimento abaixo de {config.limiar_quebra:.0%} da media dos tres anos a
 
 {tabela_markdown(tabela_quebra, 3)}
 
+## Fronteira de decisao do alerta
+
+O alerta dispara quando a previsao fica abaixo de {config.limiar_quebra:.0%} da media historica. A figura abaixo e a fronteira dessa regra: as linhas tracejadas separam os quatro resultados possiveis (acerto, alarme falso, quebra nao detectada e acerto sem quebra).
+
+![Fronteira de decisao](figures/16_fronteira_decisao_quebra_quadrantes.png)
+
+Precisao e revocacao conforme o limiar de alerta muda. O limiar vermelho foi escolhido olhando apenas a validacao (melhor F1), e o teste mostra se ele se sustenta:
+
+![Limiar de alerta](figures/17_precisao_revocacao_vs_limiar_alerta.png)
+
+Desempenho do alerta no teste com o limiar escolhido na validacao ({formatar_numero(limiar_otimo, 3) if limiar_otimo is not None else 'n/d'}):
+
+{tabela_markdown(tabela_alerta, 3)}
+
+Fronteira ilustrativa com um classificador simples em duas variaveis climaticas (nao e o modelo final; serve para visualizar como o clima separa safras com e sem quebra). {texto_fronteira}
+
+![Fronteira 2D](figures/18_fronteira_decisao_2d_ilustrativa.png)
+
 ## Analise de residuos
 
 - Vies medio (previsto menos observado): {formatar_numero(metricas['vies_kgha'])} kg/ha.
@@ -393,6 +727,8 @@ Quebra: rendimento abaixo de {config.limiar_quebra:.0%} da media dos tres anos a
 ![Residuo contra previsto](figures/12_teste_residuo_vs_previsto.png)
 
 ![Residuos por ano](figures/13_teste_residuos_por_ano.png)
+
+![Grafico quantil-quantil](figures/19_qqplot_residuos_teste.png)
 
 ## Limitacoes
 

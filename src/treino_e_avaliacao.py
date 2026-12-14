@@ -51,6 +51,43 @@ def metricas_de_quebra(teste, previsto, limiar_quebra):
     }
 
 
+def metricas_de_alerta(observado, previsto, referencia, limiar_real, limiar_alerta):
+    observado = np.asarray(observado, dtype=float)
+    previsto = np.asarray(previsto, dtype=float)
+    referencia = np.asarray(referencia, dtype=float)
+    valido = np.isfinite(observado) & np.isfinite(previsto) & np.isfinite(referencia) & (referencia > 0)
+    real = observado[valido] < limiar_real * referencia[valido]
+    alerta = previsto[valido] < limiar_alerta * referencia[valido]
+    verdadeiro_positivo = int(np.sum(real & alerta))
+    falso_positivo = int(np.sum(~real & alerta))
+    falso_negativo = int(np.sum(real & ~alerta))
+    precisao = verdadeiro_positivo / (verdadeiro_positivo + falso_positivo) if (verdadeiro_positivo + falso_positivo) > 0 else np.nan
+    revocacao = verdadeiro_positivo / (verdadeiro_positivo + falso_negativo) if (verdadeiro_positivo + falso_negativo) > 0 else np.nan
+    soma = precisao + revocacao
+    f1 = 2.0 * precisao * revocacao / soma if np.isfinite(soma) and soma > 0 else np.nan
+    return {
+        "limiar_alerta": float(limiar_alerta),
+        "verdadeiro_positivo": verdadeiro_positivo,
+        "falso_positivo": falso_positivo,
+        "falso_negativo": falso_negativo,
+        "precisao": float(precisao),
+        "revocacao": float(revocacao),
+        "f1": float(f1),
+    }
+
+
+def classificar_veredito(diferenca):
+    inferior = diferenca.get("ic95_inferior")
+    superior = diferenca.get("ic95_superior")
+    if inferior is None or superior is None or not (np.isfinite(inferior) and np.isfinite(superior)):
+        return "indeterminado"
+    if superior < 0:
+        return "supera_baseline"
+    if inferior > 0:
+        return "pior_que_baseline"
+    return "equivalente_ao_baseline"
+
+
 def intervalos_bootstrap_do_teste(residuos, config):
     saida = {}
     media_mae, mae_inf, mae_sup = bootstrap_por_cluster(
@@ -93,6 +130,14 @@ def treinar_e_avaliar_no_teste(resultado_selecao, treino, validacao, teste, conf
     residuos["residuo"] = residuos["observado"] - residuos["previsto"]
     residuos["erro_absoluto"] = residuos["residuo"].abs()
     residuos["erro_quadratico"] = residuos["residuo"] ** 2
+    residuos["erro_absoluto_baseline"] = (residuos["observado"] - residuos["previsto_baseline"]).abs()
+    media_dif, dif_inf, dif_sup = bootstrap_por_cluster(
+        residuos["erro_absoluto"] - residuos["erro_absoluto_baseline"],
+        residuos["codigo_municipio"],
+        config.n_bootstrap,
+        config.semente,
+    )
+    diferenca_vs_baseline = {"estimativa": media_dif, "ic95_inferior": dif_inf, "ic95_superior": dif_sup}
     metricas_modelo = calcular_metricas_regressao(residuos["observado"], residuos["previsto"])
     metricas_baseline = calcular_metricas_regressao(residuos["observado"], residuos["previsto_baseline"])
     por_ano = []
@@ -115,6 +160,10 @@ def treinar_e_avaliar_no_teste(resultado_selecao, treino, validacao, teste, conf
         "metricas_quebra_baseline": metricas_de_quebra(teste, previsto_baseline, config.limiar_quebra),
         "metricas_por_ano": pd.DataFrame(por_ano),
         "residuos": residuos,
+        "treino_final": treino_final,
+        "teste": teste,
+        "diferenca_vs_baseline_teste": diferenca_vs_baseline,
+        "veredito": classificar_veredito(diferenca_vs_baseline),
     }
 
 
@@ -168,6 +217,9 @@ def salvar_artefatos_do_modelo(resultado_selecao, resultado_teste, config, orige
         "metricas_quebra_modelo": resultado_teste["metricas_quebra_modelo"],
         "metricas_quebra_baseline": resultado_teste["metricas_quebra_baseline"],
         "metricas_teste_por_ano": resultado_teste["metricas_por_ano"],
+        "diferenca_erro_absoluto_vs_baseline_teste": resultado_teste["diferenca_vs_baseline_teste"],
+        "veredito_vs_baseline": resultado_teste["veredito"],
+        "curva_de_aprendizado": resultado_selecao["curva_aprendizado"],
         "avaliacoes_no_teste_nesta_execucao": 1,
     }
     caminho_json = pasta / "hiperparametros_e_metricas.json"

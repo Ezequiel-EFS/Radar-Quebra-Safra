@@ -302,6 +302,24 @@ A regra é estática, documentada e independente do alvo:
 | `reports/relatorio_final_modelo.md` | Avaliação final e análise de resíduos |
 | `reports/figures/` | Gráficos em PNG |
 
+### Guia dos gráficos (`reports/figures/`)
+
+| Gráfico | O que responde |
+|---|---|
+| `01` a `05`, `20` | EDA do treino: rendimento por ano, distribuição, ausentes, correlações com o alvo e entre variáveis climáticas |
+| `06` | Qual modelo erra menos na validação walk-forward |
+| `08_forest_diferenca_vs_baseline` | A diferença contra a referência ingênua é estatisticamente real? (barra cruzando zero = não) |
+| `09_distribuicao_erro_por_modelo` | Como o erro se distribui em cada modelo |
+| `15_rmse_por_dobra_walk_forward` | Algum modelo só ganha em um ano específico? |
+| `14_curva_de_aprendizado_treino_validacao` | Há sobreajuste? Mais anos de dados ajudariam? |
+| `07_convergencia_optuna` | A otimização de hiperparâmetros convergiu? |
+| `10`, `11`, `12`, `13`, `19` | Diagnóstico do teste: previsto contra observado, resíduos, resíduos por ano e quantil-quantil |
+| `16_fronteira_decisao_quebra_quadrantes` | Fronteira da regra de alerta: acertos, alarmes falsos e quebras não detectadas |
+| `17_precisao_revocacao_vs_limiar_alerta` | Como precisão e revocação mudam com o limiar de alerta (escolhido só na validação) |
+| `18_fronteira_decisao_2d_ilustrativa` | Fronteira de um classificador simples em duas variáveis climáticas |
+
+O topo de `reports/relatorio_final_modelo.md` traz o **veredito**: o melhor modelo e se ele realmente supera a média dos três anos anteriores. O mesmo veredito é impresso no fim do `main.py`.
+
 Carregar o modelo salvo:
 
 ```python

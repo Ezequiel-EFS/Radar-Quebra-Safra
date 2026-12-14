@@ -111,6 +111,7 @@ def avaliar_modelos_walk_forward(dados_desenvolvimento, nomes_modelos, anos_vali
             )
             bloco = dados_desenvolvimento.loc[indices_validacao, ["codigo_municipio", "ano", COLUNA_ALVO]].copy()
             bloco["previsto"] = modelo.predict(dados_desenvolvimento.loc[indices_validacao, COLUNAS_PREDITORAS])
+            bloco["referencia"] = dados_desenvolvimento.loc[indices_validacao, "rendimento_media_3a"].to_numpy()
             bloco["modelo"] = nome
             bloco["n_treino"] = len(indices_treino)
             previsoes.append(bloco)
@@ -271,6 +272,39 @@ def otimizar_hiperparametros(nome, dados_desenvolvimento, anos_validacao, config
     return parametros_finais, rmse_padrao, melhor_valor, usar_otimizado, tentativas.sort_values("value").reset_index(drop=True)
 
 
+def calcular_curva_de_aprendizado(nome, parametros, dados_desenvolvimento, anos_validacao, config, minimo_anos=3):
+    registros = []
+    for ano, _, indices_validacao in gerar_dobras_walk_forward(
+        dados_desenvolvimento, anos_validacao, config.defasagem_publicacao_anos
+    ):
+        anos_disponiveis = sorted(
+            int(a) for a in dados_desenvolvimento.loc[dados_desenvolvimento["ano"] <= ano - config.defasagem_publicacao_anos, "ano"].unique()
+        )
+        for quantidade in range(minimo_anos, len(anos_disponiveis) + 1):
+            anos_usados = anos_disponiveis[-quantidade:]
+            treino = dados_desenvolvimento[dados_desenvolvimento["ano"].isin(anos_usados)]
+            modelo = construir_pipeline(nome, parametros, config.semente)
+            modelo.fit(treino[COLUNAS_PREDITORAS], treino[COLUNA_ALVO])
+            rmse_treino = calcular_metricas_regressao(treino[COLUNA_ALVO], modelo.predict(treino[COLUNAS_PREDITORAS]))["rmse_kgha"]
+            validacao = dados_desenvolvimento.loc[indices_validacao]
+            rmse_validacao = calcular_metricas_regressao(
+                validacao[COLUNA_ALVO], modelo.predict(validacao[COLUNAS_PREDITORAS])
+            )["rmse_kgha"]
+            registros.append(
+                {"n_anos_treino": quantidade, "dobra": ano, "rmse_treino": rmse_treino, "rmse_validacao": rmse_validacao}
+            )
+    if not registros:
+        return pd.DataFrame(columns=["n_anos_treino", "rmse_treino", "rmse_validacao", "desvio_validacao", "n_dobras"])
+    quadro = pd.DataFrame(registros)
+    agregado = quadro.groupby("n_anos_treino").agg(
+        rmse_treino=("rmse_treino", "mean"),
+        rmse_validacao=("rmse_validacao", "mean"),
+        desvio_validacao=("rmse_validacao", "std"),
+        n_dobras=("dobra", "nunique"),
+    )
+    return agregado.reset_index()
+
+
 def executar_selecao_e_otimizacao(treino, validacao, config):
     desenvolvimento = pd.concat([treino, validacao], ignore_index=True)
     anos_validacao = sorted(int(a) for a in validacao["ano"].unique())
@@ -282,7 +316,10 @@ def executar_selecao_e_otimizacao(treino, validacao, config):
     parametros, rmse_padrao, rmse_otimizado, usou_otimizado, tentativas = otimizar_hiperparametros(
         escolhido, desenvolvimento, anos_validacao, config
     )
+    parametros_curva = parametros if usou_otimizado else {}
+    curva = calcular_curva_de_aprendizado(escolhido, parametros_curva, desenvolvimento, anos_validacao, config)
     return {
+        "curva_aprendizado": curva,
         "modelo_escolhido": escolhido,
         "modelo_menor_mae": melhor_mae,
         "justificativa": justificativa,

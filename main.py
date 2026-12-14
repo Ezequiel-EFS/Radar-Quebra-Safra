@@ -25,7 +25,12 @@ from src.limpeza_e_pareamento import (
     limpar_pam,
     verificar_janela_climatica,
 )
-from src.relatorios_e_graficos import gerar_eda_treino, gerar_relatorio_comparacao, gerar_relatorio_final
+from src.relatorios_e_graficos import (
+    gerar_eda_treino,
+    gerar_relatorio_comparacao,
+    gerar_relatorio_final,
+    redigir_veredito,
+)
 from src.selecao_e_optuna import executar_selecao_e_otimizacao
 from src.treino_e_avaliacao import salvar_artefatos_do_modelo, treinar_e_avaliar_no_teste
 
@@ -173,6 +178,9 @@ def executar(config):
     print(f"    modelo: {caminho_modelo}")
     print(f"    metricas: {caminho_metricas}")
     print(f"    relatorio: {caminho_final}")
+    print(f"\n    MELHOR MODELO: {resultado_teste['nome_modelo']}")
+    print(f"    VEREDITO: {redigir_veredito(resultado_teste, config, origem_clima).replace('**', '')}")
+    print(f"    Graficos em: {config.caminho('reports', 'figures')}")
     print(f"\nConcluido em {time.time() - inicio:.1f} s.")
 
 
