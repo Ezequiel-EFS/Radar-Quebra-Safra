@@ -73,7 +73,7 @@ def plotar_forest_diferencas(comparacao, caminho):
     eixo.axvline(0.0, color="red", linestyle="--")
     eixo.set_yticks(posicoes)
     eixo.set_yticklabels(quadro["modelo"])
-    eixo.set_xlabel("Diferenca do erro absoluto medio contra o baseline (kg/ha). Negativo = modelo melhor")
+    eixo.set_xlabel("Diferenca do erro absoluto medio contra o baseline (kg/ha)\nNegativo = modelo melhor")
     eixo.set_title("Diferenca contra o baseline com intervalo de 95 por cento")
     salvar_figura(figura, caminho)
 
