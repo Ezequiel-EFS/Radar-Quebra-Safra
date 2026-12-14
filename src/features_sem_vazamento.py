@@ -8,12 +8,21 @@ COLUNA_ALVO = "rendimento_kgha"
 
 COLUNAS_ANOMALIA = [f"{coluna}_anomalia" for coluna in COLUNAS_CLIMA]
 
-COLUNAS_PREDITORAS = (
-    ["latitude", "longitude", "distancia_estacao_km"]
-    + ["rendimento_lag", "rendimento_media_3a", "rendimento_desvio_3a", "area_colhida_lag", "area_plantada_lag"]
-    + COLUNAS_CLIMA
-    + COLUNAS_ANOMALIA
-)
+COLUNAS_HISTORICO = [
+    "latitude",
+    "longitude",
+    "rendimento_lag",
+    "rendimento_media_3a",
+    "rendimento_desvio_3a",
+    "rendimento_tendencia_linear",
+    "area_colhida_lag",
+    "area_plantada_lag",
+]
+
+COLUNAS_PREDITORAS = COLUNAS_HISTORICO + COLUNAS_CLIMA + COLUNAS_ANOMALIA + ["clima_ausente"]
+
+JANELA_TENDENCIA_ANOS = 5
+MINIMO_PONTOS_TENDENCIA = 3
 
 COLUNAS_CHAVE = ["codigo_municipio", "ano"]
 
@@ -27,12 +36,23 @@ def montar_base_bruta(pam_limpo, clima_municipio, municipios, config):
     grade = pd.MultiIndex.from_product([codigos, anos], names=COLUNAS_CHAVE).to_frame(index=False)
     base = grade.merge(pam_limpo, on=COLUNAS_CHAVE, how="left")
     base = base.merge(
-        clima_municipio[COLUNAS_CHAVE + ["distancia_estacao_km", "cobertura_clima"] + COLUNAS_CLIMA],
+        clima_municipio[COLUNAS_CHAVE + ["distancia_estacao_km", "cobertura_clima", "estacao_reserva"] + COLUNAS_CLIMA],
         on=COLUNAS_CHAVE,
         how="left",
     )
     base = base.merge(municipios[["codigo_municipio", "latitude", "longitude"]], on="codigo_municipio", how="left")
     return base.sort_values(COLUNAS_CHAVE).reset_index(drop=True)
+
+
+def extrapolar_tendencia_linear(janela, passos_a_frente):
+    valores = np.asarray(janela, dtype=float)
+    posicoes = np.arange(len(valores), dtype=float)
+    validos = np.isfinite(valores)
+    if validos.sum() < MINIMO_PONTOS_TENDENCIA:
+        return np.nan
+    coeficientes = np.polyfit(posicoes[validos], valores[validos], 1)
+    previsto = coeficientes[0] * (len(valores) - 1 + passos_a_frente) + coeficientes[1]
+    return float(max(previsto, 0.0))
 
 
 def gerar_variaveis(base_bruta, config):
@@ -53,11 +73,17 @@ def gerar_variaveis(base_bruta, config):
     agrupado_defasado = rendimento_defasado.groupby(base["codigo_municipio"], sort=False)
     base["rendimento_media_3a"] = agrupado_defasado.transform(lambda s: s.rolling(3, min_periods=1).mean())
     base["rendimento_desvio_3a"] = agrupado_defasado.transform(lambda s: s.rolling(3, min_periods=2).std())
+    base["rendimento_tendencia_linear"] = agrupado_defasado.transform(
+        lambda s: s.rolling(JANELA_TENDENCIA_ANOS, min_periods=MINIMO_PONTOS_TENDENCIA).apply(
+            lambda janela: extrapolar_tendencia_linear(janela, defasagem), raw=True
+        )
+    )
     base["area_colhida_lag"] = por_municipio["area_colhida_ha"].shift(defasagem)
     base["area_plantada_lag"] = por_municipio["area_plantada_ha"].shift(defasagem)
     for coluna in COLUNAS_CLIMA:
         normal = por_municipio[coluna].transform(lambda s: s.shift(1).expanding(min_periods=3).mean())
         base[f"{coluna}_anomalia"] = base[coluna] - normal
+    base["clima_ausente"] = base["clima_precip_total_mm"].isna().astype(float)
     base["limiar_quebra_kgha"] = config.limiar_quebra * base["rendimento_media_3a"]
     quebra = (base[COLUNA_ALVO] < base["limiar_quebra_kgha"]).astype(float)
     base["quebra_real"] = quebra.where(base["limiar_quebra_kgha"].notna() & base[COLUNA_ALVO].notna())
@@ -65,6 +91,42 @@ def gerar_variaveis(base_bruta, config):
         base["distancia_estacao_km"] = np.nan
     base = base[base[COLUNA_ALVO].notna() & base["rendimento_media_3a"].notna()]
     return base.reset_index(drop=True)
+
+
+def verificar_sensibilidade_ao_alvo(base_bruta, config, anos_perturbados, fator=1.7):
+    completa = gerar_variaveis(base_bruta, config)
+    colunas_comparadas = COLUNAS_PREDITORAS + ["limiar_quebra_kgha"]
+    colunas_pam = [COLUNA_ALVO, "area_colhida_ha", "area_plantada_ha"]
+    for ano_perturbado in anos_perturbados:
+        alterada = base_bruta.copy()
+        for coluna in colunas_pam:
+            alterada[coluna] = alterada[coluna].astype(float)
+        mascara = alterada["ano"] == ano_perturbado
+        for coluna in colunas_pam:
+            alterada.loc[mascara, coluna] = alterada.loc[mascara, coluna] * fator
+        resultado = gerar_variaveis(alterada, config)
+        primeiro_ano_afetado = ano_perturbado + config.defasagem_publicacao_anos
+        referencia = completa[completa["ano"] < primeiro_ano_afetado]
+        comparada = resultado[resultado["ano"] < primeiro_ano_afetado]
+        juntos = referencia[COLUNAS_CHAVE + colunas_comparadas].merge(
+            comparada[COLUNAS_CHAVE + colunas_comparadas], on=COLUNAS_CHAVE, suffixes=("_ref", "_alt"), how="inner"
+        )
+        if len(juntos) != len(referencia):
+            raise ErroVazamento(f"Perturbacao do alvo em {ano_perturbado}: conjunto de linhas mudou.")
+        for coluna in colunas_comparadas:
+            iguais = np.allclose(
+                juntos[f"{coluna}_ref"].to_numpy(dtype=float),
+                juntos[f"{coluna}_alt"].to_numpy(dtype=float),
+                equal_nan=True,
+                rtol=1e-9,
+                atol=1e-9,
+            )
+            if not iguais:
+                raise ErroVazamento(
+                    f"A variavel '{coluna}' de anos anteriores a {primeiro_ano_afetado} muda quando o rendimento "
+                    f"de {ano_perturbado} e alterado. Ha uso do alvo (ou de area) sem a defasagem de publicacao."
+                )
+    return True
 
 
 def verificar_ausencia_de_vazamento(base_bruta, config, anos_de_corte):
@@ -96,6 +158,9 @@ def verificar_ausencia_de_vazamento(base_bruta, config, anos_de_corte):
                     f"Corte em {corte}: a variavel '{coluna}' muda quando dados futuros sao removidos. "
                     "Isso indica vazamento temporal."
                 )
+    anos_disponiveis = sorted(int(a) for a in base_bruta["ano"].unique())
+    anos_perturbados = [a for a in anos_de_corte if a in anos_disponiveis] or anos_disponiveis[-1:]
+    verificar_sensibilidade_ao_alvo(base_bruta, config, anos_perturbados)
     return True
 
 
