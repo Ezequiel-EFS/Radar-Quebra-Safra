@@ -10,6 +10,7 @@ CULTURAS_SIDRA = {
     "trigo": {"codigo": "40127", "ciclo": (5, 10)},
     "arroz": {"codigo": "40102", "ciclo": (10, 3)},
     "feijao": {"codigo": "40112", "ciclo": (10, 5)},
+    "cana": {"codigo": "40106", "ciclo": (4, 3)},
 }
 
 MODOS_CLIMA = ("auto", "api", "local", "historico_zip", "sintetico_teste")

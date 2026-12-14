@@ -175,7 +175,7 @@ O orquestrador imprime o status de cada uma das 6 etapas e termina com código d
 | Argumento | Padrão | Descrição |
 |---|---|---|
 | `--uf` | PR | Sigla da UF |
-| `--cultura` | soja | soja, milho, trigo, arroz ou feijao |
+| `--cultura` | soja | soja, milho, trigo, arroz, feijao ou cana |
 | `--ano-inicio`, `--ano-fim` | 2003, 2023 | Janela de safras |
 | `--anos-validacao`, `--anos-teste` | 3, 3 | Tamanho dos blocos finais da série |
 | `--defasagem-publicacao` | 2 | Anos de atraso assumidos para a PAM estar disponível |
