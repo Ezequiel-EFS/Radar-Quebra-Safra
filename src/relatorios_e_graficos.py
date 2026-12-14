@@ -1,0 +1,406 @@
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from src.features_sem_vazamento import COLUNA_ALVO, COLUNAS_PREDITORAS
+from src.selecao_e_optuna import MODELO_REFERENCIA
+
+
+def formatar_numero(valor, casas=2):
+    if valor is None:
+        return "n/d"
+    try:
+        numero = float(valor)
+    except (TypeError, ValueError):
+        return str(valor)
+    if not np.isfinite(numero):
+        return "n/d"
+    return f"{numero:.{casas}f}"
+
+
+def tabela_markdown(quadro, casas=2):
+    if quadro is None or len(quadro) == 0:
+        return "(sem dados)"
+    quadro = quadro.astype(object)
+    colunas = list(quadro.columns)
+    linhas = ["| " + " | ".join(str(c) for c in colunas) + " |", "|" + "|".join(["---"] * len(colunas)) + "|"]
+    for _, registro in quadro.iterrows():
+        celulas = []
+        for coluna in colunas:
+            valor = registro[coluna]
+            if isinstance(valor, (float, np.floating)):
+                celulas.append(formatar_numero(valor, casas))
+            else:
+                celulas.append(str(valor))
+        linhas.append("| " + " | ".join(celulas) + " |")
+    return "\n".join(linhas)
+
+
+def salvar_figura(figura, caminho):
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    figura.tight_layout()
+    figura.savefig(caminho, dpi=130)
+    plt.close(figura)
+    return caminho
+
+
+def aviso_clima(origem_clima):
+    if origem_clima == "sintetico_apenas_teste":
+        return (
+            "> AVISO: os dados meteorologicos desta execucao sao SINTETICOS e servem apenas para teste tecnico "
+            "do pipeline. As metricas climaticas e de desempenho nao tem validade cientifica.\n\n"
+        )
+    return ""
+
+
+def gerar_eda_treino(treino, config, origem_clima):
+    pasta_figuras = config.caminho("reports", "figures")
+    dados = treino.copy()
+    dados["razao_rendimento_historico"] = dados[COLUNA_ALVO] / dados["rendimento_media_3a"]
+    por_ano = dados.groupby("ano")[COLUNA_ALVO].describe(percentiles=[0.25, 0.5, 0.75])
+
+    figura, eixo = plt.subplots(figsize=(8, 4.5))
+    eixo.plot(por_ano.index, por_ano["50%"], marker="o", label="mediana")
+    eixo.fill_between(por_ano.index, por_ano["25%"], por_ano["75%"], alpha=0.25, label="quartis 25 a 75")
+    eixo.set_xlabel("Ano da safra")
+    eixo.set_ylabel("Rendimento (kg/ha)")
+    eixo.set_title("Rendimento municipal por ano (treino)")
+    eixo.legend()
+    salvar_figura(figura, pasta_figuras / "01_rendimento_por_ano_treino.png")
+
+    figura, eixo = plt.subplots(figsize=(7, 4.5))
+    eixo.hist(dados[COLUNA_ALVO].dropna(), bins=40)
+    eixo.set_xlabel("Rendimento (kg/ha)")
+    eixo.set_ylabel("Frequencia")
+    eixo.set_title("Distribuicao do rendimento (treino)")
+    salvar_figura(figura, pasta_figuras / "02_distribuicao_rendimento_treino.png")
+
+    ausentes = dados[COLUNAS_PREDITORAS].isna().mean().sort_values(ascending=False) * 100.0
+    figura, eixo = plt.subplots(figsize=(8, 6))
+    eixo.barh(ausentes.index[::-1], ausentes.values[::-1])
+    eixo.set_xlabel("Valores ausentes (%)")
+    eixo.set_title("Ausencia por variavel preditora (treino)")
+    salvar_figura(figura, pasta_figuras / "03_valores_ausentes_treino.png")
+
+    correlacoes = (
+        dados[COLUNAS_PREDITORAS + [COLUNA_ALVO, "razao_rendimento_historico"]]
+        .corr(method="spearman")[[COLUNA_ALVO, "razao_rendimento_historico"]]
+        .drop(index=[COLUNA_ALVO, "razao_rendimento_historico"])
+    )
+    correlacoes = correlacoes.reindex(correlacoes[COLUNA_ALVO].abs().sort_values(ascending=False).index)
+    figura, eixo = plt.subplots(figsize=(8, 7))
+    posicoes = np.arange(len(correlacoes))
+    eixo.barh(posicoes - 0.2, correlacoes[COLUNA_ALVO].values, height=0.4, label="rendimento")
+    eixo.barh(posicoes + 0.2, correlacoes["razao_rendimento_historico"].values, height=0.4, label="razao ao historico")
+    eixo.set_yticks(posicoes)
+    eixo.set_yticklabels(correlacoes.index)
+    eixo.invert_yaxis()
+    eixo.set_xlabel("Correlacao de Spearman")
+    eixo.set_title("Correlacao das variaveis com o alvo (treino)")
+    eixo.legend()
+    salvar_figura(figura, pasta_figuras / "04_correlacao_spearman_treino.png")
+
+    figura, eixo = plt.subplots(figsize=(7, 4.5))
+    base_dispersao = dados[["clima_precip_total_mm_anomalia", "razao_rendimento_historico"]].dropna()
+    eixo.scatter(
+        base_dispersao["clima_precip_total_mm_anomalia"], base_dispersao["razao_rendimento_historico"], s=8, alpha=0.4
+    )
+    eixo.axhline(config.limiar_quebra, color="red", linestyle="--", label="limiar de quebra")
+    eixo.set_xlabel("Anomalia da chuva do ciclo (mm)")
+    eixo.set_ylabel("Rendimento dividido pela media historica")
+    eixo.set_title("Chuva e rendimento relativo (treino)")
+    eixo.legend()
+    salvar_figura(figura, pasta_figuras / "05_anomalia_chuva_vs_razao_treino.png")
+
+    descritivas = dados[[COLUNA_ALVO, "area_colhida_lag", "clima_precip_total_mm", "clima_tmax_media_c", "clima_dias_secos_max"]].describe().T
+    descritivas = descritivas.reset_index().rename(columns={"index": "variavel"})
+    prevalencia = dados["quebra_real"].mean()
+    taxa_por_ano = dados.groupby("ano")["quebra_real"].mean().reset_index().rename(columns={"quebra_real": "taxa_quebra"})
+    tabela_ausentes = ausentes.head(10).reset_index()
+    tabela_ausentes.columns = ["variavel", "ausentes_pct"]
+    tabela_correlacao = correlacoes.head(10).reset_index().rename(
+        columns={"index": "variavel", COLUNA_ALVO: "spearman_rendimento", "razao_rendimento_historico": "spearman_razao"}
+    )
+    cobertura = dados["cobertura_clima"].mean() if "cobertura_clima" in dados.columns else np.nan
+
+    texto = f"""# Relatorio de Analise Exploratoria (somente treino)
+
+{aviso_clima(origem_clima)}Cultura: {config.cultura}. UF: {config.uf.upper()}. Origem do clima: {origem_clima}.
+
+Esta analise usa exclusivamente o conjunto de treino. Os conjuntos de validacao e de teste nao foram abertos.
+
+## Escopo dos dados
+
+- Anos do treino: {int(dados['ano'].min())} a {int(dados['ano'].max())}.
+- Observacoes municipio-ano: {len(dados)}.
+- Municipios distintos: {dados['codigo_municipio'].nunique()}.
+- Rendimento medio: {formatar_numero(dados[COLUNA_ALVO].mean())} kg/ha. Mediana: {formatar_numero(dados[COLUNA_ALVO].median())} kg/ha.
+- Cobertura media dos dados climaticos nas janelas de ciclo: {formatar_numero(cobertura, 3)}.
+
+## Estatisticas descritivas
+
+{tabela_markdown(descritivas)}
+
+## Evolucao temporal do rendimento
+
+O rendimento por ano mostra tendencia e dispersao entre municipios. A figura `figures/01_rendimento_por_ano_treino.png` apresenta a mediana e os quartis. Como existe tendencia tecnologica, o modelo usa defasagens e medias historicas do proprio municipio em vez de depender do nivel absoluto do ano.
+
+![Rendimento por ano](figures/01_rendimento_por_ano_treino.png)
+
+![Distribuicao do rendimento](figures/02_distribuicao_rendimento_treino.png)
+
+## Quebra de safra no treino
+
+Definicao: quebra ocorre quando o rendimento do ano fica abaixo de {config.limiar_quebra:.0%} da media dos tres anos anteriores disponiveis (com a defasagem de publicacao de {config.defasagem_publicacao_anos} ano(s)).
+
+- Prevalencia de quebra no treino: {formatar_numero(prevalencia * 100, 1)} por cento das observacoes.
+
+{tabela_markdown(taxa_por_ano, 3)}
+
+## Valores ausentes
+
+As dez variaveis com maior ausencia (a imputacao por mediana e feita apenas dentro de cada pipeline, ajustada somente nos dados de treino de cada dobra):
+
+{tabela_markdown(tabela_ausentes)}
+
+![Valores ausentes](figures/03_valores_ausentes_treino.png)
+
+## Associacoes com o alvo
+
+Correlacao de Spearman calculada apenas no treino. A coluna de razao compara o rendimento ao historico do municipio, o que isola o efeito do clima da diferenca de nivel entre municipios.
+
+{tabela_markdown(tabela_correlacao, 3)}
+
+![Correlacao](figures/04_correlacao_spearman_treino.png)
+
+![Chuva e razao](figures/05_anomalia_chuva_vs_razao_treino.png)
+
+## Observacoes e cuidados
+
+- Todas as variaveis defasadas do alvo usam deslocamento de {config.defasagem_publicacao_anos} ano(s), refletindo a data de publicacao da PAM.
+- As anomalias climaticas usam normais calculadas apenas com anos anteriores ao da observacao.
+- Nenhuma decisao de modelagem foi tomada olhando validacao ou teste.
+"""
+    caminho = config.caminho("reports", "relatorio_eda.md")
+    caminho.write_text(texto, encoding="utf-8")
+    return caminho
+
+
+def gerar_relatorio_comparacao(resultado_selecao, config, origem_clima):
+    pasta_figuras = config.caminho("reports", "figures")
+    metricas = resultado_selecao["metricas_walk_forward"]
+    comparacao_baseline = resultado_selecao["comparacao_com_baseline"]
+    comparacao_candidatos = resultado_selecao["comparacao_entre_candidatos"]
+    tentativas = resultado_selecao["tentativas_optuna"]
+
+    figura, eixo = plt.subplots(figsize=(7, 4))
+    eixo.bar(metricas["modelo"], metricas["mae_kgha"])
+    eixo.set_ylabel("Erro absoluto medio (kg/ha)")
+    eixo.set_title("Validacao walk-forward: erro por modelo")
+    eixo.tick_params(axis="x", rotation=20)
+    salvar_figura(figura, pasta_figuras / "06_comparacao_modelos_walk_forward.png")
+
+    if not tentativas.empty:
+        figura, eixo = plt.subplots(figsize=(7, 4))
+        ordenadas = tentativas.sort_values("number")
+        eixo.plot(ordenadas["number"], ordenadas["value"].cummin(), marker="o")
+        eixo.set_xlabel("Tentativa do Optuna")
+        eixo.set_ylabel("Menor erro quadratico medio (raiz) ate o momento")
+        eixo.set_title("Convergencia da otimizacao")
+        salvar_figura(figura, pasta_figuras / "07_convergencia_optuna.png")
+
+    parametros = resultado_selecao["parametros_otimizados"]
+    texto_parametros = "\n".join(f"- {chave}: {valor}" for chave, valor in parametros.items()) or "- parametros padrao do modelo"
+    texto = f"""# Comparacao Estatistica de Modelos
+
+{aviso_clima(origem_clima)}Origem do clima: {origem_clima}. Cultura: {config.cultura}. UF: {config.uf.upper()}.
+
+## Protocolo
+
+- Validacao walk-forward: para cada ano de validacao {resultado_selecao['anos_validacao']}, o modelo e ajustado somente com anos ate (ano de validacao menos {config.defasagem_publicacao_anos}) e avaliado no ano seguinte. Nao ha embaralhamento aleatorio.
+- Imputacao, escalonamento e ajuste dos modelos ocorrem dentro de Pipelines treinados apenas nas linhas de treino de cada dobra.
+- O conjunto de teste nao participou da selecao nem da otimizacao.
+- Metrica principal de escolha: erro absoluto medio fora da amostra. Metrica secundaria: raiz do erro quadratico medio.
+
+## Desempenho fora da amostra
+
+{tabela_markdown(metricas)}
+
+![Comparacao](figures/06_comparacao_modelos_walk_forward.png)
+
+## Comparacao contra o baseline (media dos tres anos anteriores)
+
+Diferenca media do erro absoluto (modelo menos baseline). Valores negativos indicam modelo melhor. O intervalo de confianca de 95 por cento vem de bootstrap por municipio ({config.n_bootstrap} reamostragens), que respeita a correlacao entre anos do mesmo municipio. O teste de Wilcoxon pareado usa a diferenca media por municipio.
+
+{tabela_markdown(comparacao_baseline, 4)}
+
+## Comparacao entre candidatos
+
+Referencia: modelo com menor erro absoluto medio ({resultado_selecao['modelo_menor_mae']}).
+
+{tabela_markdown(comparacao_candidatos, 4)}
+
+## Decisao
+
+{resultado_selecao['justificativa']}
+
+Modelo escolhido: **{resultado_selecao['modelo_escolhido']}**.
+
+Regra de decisao definida antes dos resultados: escolher o candidato de menor erro absoluto medio; se algum candidato mais simples tiver diferenca cujo intervalo de confianca contem zero e teste de Wilcoxon sem evidencia (valor p maior ou igual a 0,05), preferir o mais simples.
+
+## Otimizacao de hiperparametros (Optuna)
+
+- Algoritmo de busca: TPE com semente {config.semente}. Tentativas: {config.n_trials}.
+- Objetivo: raiz do erro quadratico medio medio nas dobras walk-forward.
+- Resultado com parametros padrao: {formatar_numero(resultado_selecao['rmse_walk_forward_padrao'])} kg/ha.
+- Melhor resultado encontrado: {formatar_numero(resultado_selecao['rmse_walk_forward_otimizado'])} kg/ha.
+- Parametros otimizados adotados: {"sim" if resultado_selecao['usou_parametros_otimizados'] else "nao (padrao mantido por nao haver ganho)"}.
+
+Hiperparametros finais:
+
+{texto_parametros}
+
+Aviso: o resultado da otimizacao e medido nas mesmas dobras usadas para buscar os parametros, entao e otimista. A medida honesta de generalizacao e a avaliacao unica no teste.
+"""
+    caminho = config.caminho("reports", "comparacao_estatistica_modelos.md")
+    caminho.write_text(texto, encoding="utf-8")
+    return caminho
+
+
+def gerar_relatorio_final(resultado_selecao, resultado_teste, config, origem_clima):
+    pasta_figuras = config.caminho("reports", "figures")
+    residuos = resultado_teste["residuos"]
+
+    figura, eixo = plt.subplots(figsize=(6, 6))
+    eixo.scatter(residuos["observado"], residuos["previsto"], s=8, alpha=0.4)
+    limite_inferior = float(min(residuos["observado"].min(), residuos["previsto"].min()))
+    limite_superior = float(max(residuos["observado"].max(), residuos["previsto"].max()))
+    eixo.plot([limite_inferior, limite_superior], [limite_inferior, limite_superior], color="red", linestyle="--")
+    eixo.set_xlabel("Observado (kg/ha)")
+    eixo.set_ylabel("Previsto (kg/ha)")
+    eixo.set_title("Teste: previsto contra observado")
+    salvar_figura(figura, pasta_figuras / "10_teste_previsto_vs_observado.png")
+
+    figura, eixo = plt.subplots(figsize=(7, 4.5))
+    eixo.hist(residuos["residuo"], bins=40)
+    eixo.axvline(0.0, color="red", linestyle="--")
+    eixo.set_xlabel("Residuo (observado menos previsto, kg/ha)")
+    eixo.set_ylabel("Frequencia")
+    eixo.set_title("Teste: distribuicao dos residuos")
+    salvar_figura(figura, pasta_figuras / "11_teste_residuos_histograma.png")
+
+    figura, eixo = plt.subplots(figsize=(7, 4.5))
+    eixo.scatter(residuos["previsto"], residuos["residuo"], s=8, alpha=0.4)
+    eixo.axhline(0.0, color="red", linestyle="--")
+    eixo.set_xlabel("Previsto (kg/ha)")
+    eixo.set_ylabel("Residuo (kg/ha)")
+    eixo.set_title("Teste: residuo contra previsto")
+    salvar_figura(figura, pasta_figuras / "12_teste_residuo_vs_previsto.png")
+
+    figura, eixo = plt.subplots(figsize=(7, 4.5))
+    dados_caixa = [grupo["residuo"].to_numpy() for _, grupo in residuos.groupby("ano")]
+    eixo.boxplot(dados_caixa, tick_labels=[str(a) for a in sorted(residuos["ano"].unique())])
+    eixo.axhline(0.0, color="red", linestyle="--")
+    eixo.set_xlabel("Ano")
+    eixo.set_ylabel("Residuo (kg/ha)")
+    eixo.set_title("Teste: residuos por ano")
+    salvar_figura(figura, pasta_figuras / "13_teste_residuos_por_ano.png")
+
+    erro_por_municipio = residuos.groupby("codigo_municipio")["erro_absoluto"].mean()
+    quantis = erro_por_municipio.quantile([0.1, 0.5, 0.9]).rename("erro_absoluto_medio_kgha").reset_index()
+    quantis = quantis.rename(columns={"index": "quantil", "level_0": "quantil"})
+    quantis.columns = ["quantil", "erro_absoluto_medio_kgha"]
+    piores = erro_por_municipio.sort_values(ascending=False).head(5).reset_index()
+    piores.columns = ["codigo_municipio", "erro_absoluto_medio_kgha"]
+    desvio_residuo = float(residuos["residuo"].std()) if len(residuos) > 1 else np.nan
+    assimetria = float(residuos["residuo"].skew()) if len(residuos) > 2 else np.nan
+
+    metricas = resultado_teste["metricas_teste"]
+    metricas_base = resultado_teste["metricas_teste_baseline"]
+    intervalos = resultado_teste["intervalos_bootstrap"]
+    comparativo = pd.DataFrame(
+        [
+            {"modelo": resultado_teste["nome_modelo"], **{k: v for k, v in metricas.items()}},
+            {"modelo": MODELO_REFERENCIA, **{k: v for k, v in metricas_base.items()}},
+        ]
+    )
+    quebra_modelo = resultado_teste["metricas_quebra_modelo"]
+    quebra_base = resultado_teste["metricas_quebra_baseline"]
+    tabela_quebra = pd.DataFrame(
+        [
+            {"modelo": resultado_teste["nome_modelo"], **{k: (v if v is not None else np.nan) for k, v in quebra_modelo.items()}},
+            {"modelo": MODELO_REFERENCIA, **{k: (v if v is not None else np.nan) for k, v in quebra_base.items()}},
+        ]
+    )[["modelo", "n_avaliados", "prevalencia_quebra_real", "verdadeiro_positivo", "falso_positivo", "falso_negativo", "precisao", "revocacao", "f1"]]
+
+    melhora_mae = (
+        (metricas_base["mae_kgha"] - metricas["mae_kgha"]) / metricas_base["mae_kgha"] * 100.0
+        if metricas_base["mae_kgha"] and np.isfinite(metricas_base["mae_kgha"])
+        else np.nan
+    )
+
+    texto = f"""# Relatorio Final de Avaliacao
+
+{aviso_clima(origem_clima)}Cultura: {config.cultura}. UF: {config.uf.upper()}. Origem do clima: {origem_clima}.
+
+## Protocolo de avaliacao
+
+- Modelo: **{resultado_teste['nome_modelo']}**, selecionado e otimizado somente com treino e validacao.
+- Treino final: anos {resultado_teste['anos_treino_final'][0]} a {resultado_teste['anos_treino_final'][1]} ({resultado_teste['n_treino_final']} observacoes). Regra: usar apenas anos ate (primeiro ano de teste menos {config.defasagem_publicacao_anos}), coerente com o atraso de publicacao da PAM.
+- Teste temporal intocado: anos {resultado_teste['anos_teste']} ({resultado_teste['n_teste']} observacoes), avaliado uma unica vez.
+- Hiperparametros: {resultado_teste['parametros'] or 'padrao'}.
+
+## Metricas no teste
+
+{tabela_markdown(comparativo, 3)}
+
+Intervalos de confianca de 95 por cento (bootstrap por municipio):
+
+- Erro absoluto medio: {formatar_numero(intervalos['mae_kgha']['estimativa'])} kg/ha (de {formatar_numero(intervalos['mae_kgha']['ic95_inferior'])} a {formatar_numero(intervalos['mae_kgha']['ic95_superior'])}).
+- Raiz do erro quadratico medio: {formatar_numero(intervalos['rmse_kgha']['estimativa'])} kg/ha (de {formatar_numero(intervalos['rmse_kgha']['ic95_inferior'])} a {formatar_numero(intervalos['rmse_kgha']['ic95_superior'])}).
+- Reducao percentual do erro absoluto medio em relacao ao baseline: {formatar_numero(melhora_mae, 1)} por cento.
+
+Metricas por ano de teste:
+
+{tabela_markdown(resultado_teste['metricas_por_ano'], 3)}
+
+## Deteccao de quebra de safra
+
+Quebra: rendimento abaixo de {config.limiar_quebra:.0%} da media dos tres anos anteriores disponiveis. Alerta do modelo: previsao abaixo do mesmo limiar. O limiar foi fixado antes de qualquer resultado. O baseline nunca emite alerta por construcao, pois sua previsao e a propria media de referencia.
+
+{tabela_markdown(tabela_quebra, 3)}
+
+## Analise de residuos
+
+- Vies medio (previsto menos observado): {formatar_numero(metricas['vies_kgha'])} kg/ha.
+- Desvio padrao dos residuos: {formatar_numero(desvio_residuo)} kg/ha. Assimetria: {formatar_numero(assimetria)}.
+- Erro absoluto medio por municipio (quantis 10, 50 e 90):
+
+{tabela_markdown(quantis)}
+
+- Municipios com maior erro medio:
+
+{tabela_markdown(piores)}
+
+![Previsto contra observado](figures/10_teste_previsto_vs_observado.png)
+
+![Histograma dos residuos](figures/11_teste_residuos_histograma.png)
+
+![Residuo contra previsto](figures/12_teste_residuo_vs_previsto.png)
+
+![Residuos por ano](figures/13_teste_residuos_por_ano.png)
+
+## Limitacoes
+
+- Mudancas de regime fora do periodo de treino (novas cultivares, secas extremas sem precedente) tendem a gerar erros maiores.
+- O pareamento usa a estacao mais proxima com cobertura suficiente; em regioes com poucas estacoes a distancia pode ser grande (variavel `distancia_estacao_km`).
+- A PAM e publicada com atraso; a defasagem de {config.defasagem_publicacao_anos} ano(s) e uma escolha conservadora e configuravel.
+- A taxa de quebra no teste pode diferir da do treino; compare precisao e revocacao com a prevalencia.
+"""
+    caminho = config.caminho("reports", "relatorio_final_modelo.md")
+    caminho.write_text(texto, encoding="utf-8")
+    return caminho
